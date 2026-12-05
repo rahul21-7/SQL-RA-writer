@@ -14,17 +14,25 @@ This project bridges statistical AI logic (using LLMs) with deterministic databa
 *   **Animations (GSAP)**: GreenSock Animation Platform handles smooth tweening transitions for the 3D-camera, input slide panels, load status indicators, and screen entrance effects to build a premium feel.
 
 ### 2. The Core Translator Engine (Go Backend)
-*   **Go Standard Library HTTP Server**: Uses `net/http` to host the static file server and expose server routes:
-    *   `POST /api/query`: Forwards natural language prompts to the AI engine, obtains predicted Relational Algebra (RA) strings, parses them, and translates them to standard SQL.
-    *   `POST /api/execute`: Runs generated SQL on the configured database engine.
-    *   `POST /api/feedback`: Appends human feedback ratings (Correct, Partial, Wrong) and comments to a JSONL log file.
-    *   `POST /api/stats`: Serves metadata and aggregation values of human alignment.
-    *   `GET /api/schema`: Runs SQL introspection queries to discover database layouts.
+*   **Configuration (`internal/config/config.go`)**: Unified loader merging `config.json` and environment variables (`DB_*`, `LLM_*`, `AGENT_*`, `EMBEDDING_*`, `PORT`, `API_AUTH_TOKEN`).
+*   **Go HTTP Server (`internal/server/server.go`)**: Production `net/http` server with structured `slog` logging, panic recovery, CORS, optional Bearer auth, graceful shutdown, and routes:
+    *   `GET /healthz` & `GET /readyz`: Liveness and database readiness probes.
+    *   `POST /api/query`: Runs schema retrieval + the tool-calling LLM agent, compiles RA to SQL, and returns `ra`, `sql`, `retrieved_tables`, and `tool_trace`.
+    *   `POST /api/execute`: Executes generated SQL on the pooled database engine with strict read-only guardrails, timeouts, and row caps.
+    *   `POST /api/feedback` & `GET /api/stats`: Thread-safe human feedback persistence (`internal/feedback/store.go`) and accuracy aggregation.
+    *   `GET /api/schema`: Returns rich introspected schema (types, PKs, FKs) or top-K retrieved tables (`?q=...`).
+    *   `POST /api/seed`: Seeds sample Office schema on PostgreSQL, MySQL, or SQLite.
     *   `GET /api/benchmarks`: Serves saved accuracy evaluation metrics.
-*   **Database Introspection (`internal/db/executor.go`)**: Automatically queries system schemas (e.g., `sqlite_master` or `information_schema.columns`) to discover current table metadata (table names, column types) dynamically to construct LLM schema prompts.
+*   **Multi-Provider LLM & Tool Agent (`internal/agent/`)**:
+    *   `provider.go`: Supports OpenAI-compatible APIs (OpenAI, OpenRouter, Groq, vLLM, Ollama, local server), native Google Gemini (`generateContent`), and native Anthropic (`messages`) with retries and timeouts.
+    *   `tools.go` & `agent.go`: Bounded tool-calling loop (`list_tables`, `get_table_schema`, `sample_column_values`, `validate_ra` via `EXPLAIN` dry-run), plus backwards-compatible single-shot mode for fine-tuned local models.
+*   **Database Pool, Guardrails & Retrieval (`internal/db/`, `internal/retrieval/`)**:
+    *   Pooled `*sql.DB` with TTL-cached rich introspection (`information_schema` / `sqlite_master` + PKs/FKs).
+    *   `ValidateReadOnlySQL` blocking non-`SELECT`/`WITH` statements, stacked queries, and DDL/DML keywords.
+    *   Hybrid BM25 + optional embedding similarity + 1-hop FK graph expansion in `internal/retrieval/retriever.go`.
 *   **Relational Algebra AST Compiler (`internal/algebra/`)**:
-    *   `parser.go`: A recursive-descent compiler parsing RA operators like Projection ($\pi$), Selection ($\sigma$), Rename ($\rho$), Join ($\bowtie$), and Aggregation ($\gamma$).
-    *   `translator.go`: Traverses the parsed Abstract Syntax Tree (AST) recursively and outputs standardized SQL queries adhering to standard DBMS dialects.
+    *   `parser.go`: UTF-8-safe recursive-descent parser supporting Projection ($\pi$), Selection ($\sigma$), Join ($\bowtie$ / $\bowtie_{cond}$), Aggregation + `HAVING` ($\gamma$), Distinct ($\delta$), Sort ($\tau$), Limit ($\lambda$), Rename ($\rho$), and Set Operations ($\cup, \cap, -$).
+    *   `translator.go`: Traverses the AST and generates SQL with unique subquery aliases (`sub`, `sub2`, ...) and quote-safe alias stripping.
 
 ### 3. The AI & Reinforcement Learning Layer (Python Engine)
 *   **Inference Server (`python/server.py`)**: Runs a lightweight Flask API on port 8000 exposing OpenAI-compatible completion endpoints. It loads model weights quantized to 4-bit precision to enable rapid inference on consumer-grade hardware.

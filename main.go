@@ -2,43 +2,23 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
+	"context"
+	"flag"
 	"fmt"
-	"log"
 	"os"
 	"strings"
 	"time"
 
 	"ra-sql-agent/internal/agent"
-	"ra-sql-agent/internal/algebra"
+	"ra-sql-agent/internal/config"
 	"ra-sql-agent/internal/db"
-	"ra-sql-agent/internal/schema"
+	"ra-sql-agent/internal/feedback"
 	"ra-sql-agent/internal/server"
 
 	_ "github.com/glebarez/go-sqlite"
 )
 
-type FeedbackEntry struct {
-	Timestamp    string `json:"timestamp"`
-	Question     string `json:"question"`
-	DBID         string `json:"db_id"`
-	SchemaInfo   string `json:"schema_info"`
-	PredictedRA  string `json:"predicted_ra"`
-	GeneratedSQL string `json:"generated_sql"`
-	Rating       string `json:"rating"`
-	Comment      string `json:"comment"`
-}
-
-func saveFeedback(entry FeedbackEntry) error {
-	f, err := os.OpenFile("feedback_log.jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return json.NewEncoder(f).Encode(entry)
-}
-
-func askFeedback(reader *bufio.Reader, question, dbID, schemaInfo, ra, sql string) {
+func askFeedback(reader *bufio.Reader, fbStore *feedback.Store, question, dbID, schemaInfo, ra, sql string) {
 	fmt.Println("\n  Rating: [2=correct / 1=partial / 0=wrong / s=skip]")
 	fmt.Print("  > ")
 	raw, _ := reader.ReadString('\n')
@@ -48,7 +28,7 @@ func askFeedback(reader *bufio.Reader, question, dbID, schemaInfo, ra, sql strin
 	}
 	fmt.Print("  Comment: ")
 	commentRaw, _ := reader.ReadString('\n')
-	entry := FeedbackEntry{
+	entry := feedback.Entry{
 		Timestamp:    time.Now().Format(time.RFC3339),
 		Question:     question,
 		DBID:         dbID,
@@ -58,62 +38,126 @@ func askFeedback(reader *bufio.Reader, question, dbID, schemaInfo, ra, sql strin
 		Rating:       rating,
 		Comment:      strings.TrimSpace(commentRaw),
 	}
-	saveFeedback(entry)
+	if err := fbStore.Save(entry); err != nil {
+		fmt.Printf("  Could not save feedback: %v\n", err)
+	}
 }
 
-func runAgentMode(reader *bufio.Reader) {
-	conn, cfg, err := db.Connect()
+func runAgentMode(reader *bufio.Reader, cfg *config.Config) {
+	store, err := db.NewStore(cfg)
 	if err != nil {
 		fmt.Printf("Connection error: %v\n", err)
 		return
 	}
-	defer conn.Close()
+	defer store.Close()
 
-	schemaInfo, _ := db.DiscoverSchema(conn, cfg)
-	fmt.Println("\n--- Current Schema ---\n" + schemaInfo + "----------------------")
+	schemaObj, err := store.GetSchema(context.Background())
+	if err != nil {
+		fmt.Printf("Schema error: %v\n", err)
+		return
+	}
+	schemaText := schemaObj.FormatRich()
+	fmt.Println("\n--- Current Schema ---\n" + schemaText + "----------------------")
+	fmt.Printf("Active LLM: %s (%s) | Tools: %v\n", cfg.LLMProvider, cfg.LLMModel, cfg.AgentEnableTools)
+
+	ag := agent.NewAgent(cfg, nil, store, nil)
+	fbStore := feedback.NewStore(cfg.FeedbackLogPath)
 
 	for {
 		fmt.Print("\nQuestion: ")
 		question, _ := reader.ReadString('\n')
 		question = strings.TrimSpace(question)
-		if question == "exit" || question == "" { return }
+		if question == "exit" || question == "" {
+			return
+		}
 
-		RAString, _ := agent.PredictRA(question, "postgres", schemaInfo, "standard")
-		parsedRA := algebra.ParseRA(RAString)
-		generatedSQL := parsedRA.ToSQL()
+		res, err := ag.GenerateQuery(context.Background(), agent.GenerateRequest{
+			Question: question,
+			DBID:     cfg.Dialect,
+			Mode:     "standard",
+		})
+		if err != nil {
+			fmt.Printf("Agent error: %v\n", err)
+			continue
+		}
 
-		fmt.Printf("\nRA:  %s\nSQL: %s\n", RAString, generatedSQL)
+		fmt.Printf("\nRA:  %s\nSQL: %s\n", res.RA, res.SQL)
+		if len(res.RetrievedTables) > 0 {
+			fmt.Printf("Tables: %s\n", strings.Join(res.RetrievedTables, ", "))
+		}
+		if len(res.ToolTrace) > 0 {
+			fmt.Printf("Tool steps: %d\n", len(res.ToolTrace))
+		}
 
-		results, cols, err := db.ExecuteQuery(conn, cfg, generatedSQL)
+		results, cols, truncated, err := store.ExecuteQuery(context.Background(), res.SQL)
 		if err == nil {
 			db.PrintResults(results, cols)
+			if truncated {
+				fmt.Println("  (output truncated to max row limit)")
+			}
 		} else {
 			fmt.Printf("Query error: %v\n", err)
 		}
-		askFeedback(reader, question, "postgres", schemaInfo, RAString, generatedSQL)
+		askFeedback(reader, fbStore, question, cfg.Dialect, schemaObj.FormatCompact(), res.RA, res.SQL)
 	}
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "web" {
-		server.Start(8080)
+	configPath := flag.String("config", "./config.json", "Path to config.json")
+	portFlag := flag.Int("port", 0, "Override HTTP server port")
+	noBrowser := flag.Bool("no-browser", false, "Do not auto-open browser in web mode")
+
+	// Support legacy "ra-sql-agent web" positional subcommand as well as flags after it.
+	var cmd string
+	args := os.Args[1:]
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd = strings.ToLower(args[0])
+		_ = flag.CommandLine.Parse(args[1:])
+	} else {
+		flag.Parse()
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Printf("Config warning: %v\n", err)
+		cfg = config.DefaultConfig()
+		config.ResolveDefaults(cfg)
+	}
+	if *portFlag > 0 {
+		cfg.ServerPort = *portFlag
+	}
+	if *noBrowser {
+		cfg.OpenBrowser = false
+	}
+
+	if cmd == "web" {
+		server.StartWithConfig(cfg)
+		return
+	}
+	if cmd == "agent" {
+		runAgentMode(bufio.NewReader(os.Stdin), cfg)
 		return
 	}
 
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Println("RA-SQL Agent Interface")
+	fmt.Printf("Provider: %s (%s) | DB: %s\n", cfg.LLMProvider, cfg.LLMModel, cfg.Dialect)
 	fmt.Println("Commands: agent, web, quit")
 
 	for {
 		fmt.Print("\n> ")
 		cmdRaw, _ := reader.ReadString('\n')
-		cmd := strings.TrimSpace(strings.ToLower(cmdRaw))
+		line := strings.TrimSpace(strings.ToLower(cmdRaw))
 
-		switch cmd {
-		case "agent": runAgentMode(reader)
-		case "web":   server.Start(8080)
-		case "quit":  return
-		default:     fmt.Println("Unknown command.")
+		switch line {
+		case "agent":
+			runAgentMode(reader, cfg)
+		case "web":
+			server.StartWithConfig(cfg)
+		case "quit", "exit":
+			return
+		default:
+			fmt.Println("Unknown command.")
 		}
 	}
 }

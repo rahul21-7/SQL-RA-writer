@@ -1,121 +1,383 @@
 package algebra
 
 import (
-	"regexp"
+	"fmt"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
-func clean(s string) string {
-	// Allow letters, digits, spaces, comparison operators, dots, parens, commas, ⨝, and *
-	// Note: Go regexp does not support \uXXXX — use the literal character.
-	reg := regexp.MustCompile(`[^a-zA-Z0-9\s><=!\*\._\(\),⨝]`)
-	return strings.TrimSpace(reg.ReplaceAllString(s, ""))
+// ParseRA parses a Relational Algebra string into an RAExpression tree.
+// Returns nil on empty input or an approximate Relation node if malformed (backwards compatible).
+func ParseRA(input string) *RAExpression {
+	expr, err := ParseRAStrict(input)
+	if err != nil {
+		trimmed := strings.TrimSpace(input)
+		if trimmed == "" {
+			return nil
+		}
+		return &RAExpression{Type: Relation, Table: formatTableSource(trimmed)}
+	}
+	return expr
 }
 
-// ParseRA parses a Relational Algebra string into an RAExpression tree.
-func ParseRA(input string) *RAExpression {
+// ParseRAStrict parses a Relational Algebra string into an RAExpression tree
+// and returns a descriptive error if the syntax is invalid or unbalanced.
+func ParseRAStrict(input string) (*RAExpression, error) {
+	input = strings.TrimSpace(input)
+	input = strings.TrimPrefix(input, "RA:")
 	input = strings.TrimSpace(input)
 	if input == "" {
-		return nil
+		return nil, fmt.Errorf("empty relational algebra expression")
 	}
 
-	// Find the first RA operator (γ, σ, π)
-	var op rune
-	opIdx := -1
-	for i, r := range input {
-		if r == 'γ' || r == 'σ' || r == 'π' {
-			op = r
-			opIdx = i
+	if err := validateBalancedParens(input); err != nil {
+		return nil, err
+	}
+
+	return parseExpr(input)
+}
+
+func parseExpr(input string) (*RAExpression, error) {
+	input = stripOuterParens(strings.TrimSpace(input))
+	if input == "" {
+		return nil, fmt.Errorf("empty sub-expression")
+	}
+
+	// 1. Check top-level binary set operators (∪, ∩, −) outside parentheses/quotes.
+	if left, op, right, ok := splitTopLevelSetOp(input); ok {
+		lExpr, err := parseExpr(left)
+		if err != nil {
+			return nil, fmt.Errorf("left side of %s: %w", op, err)
+		}
+		rExpr, err := parseExpr(right)
+		if err != nil {
+			return nil, fmt.Errorf("right side of %s: %w", op, err)
+		}
+		return &RAExpression{
+			Type:    SetOp,
+			SetKind: op,
+			Input:   lExpr,
+			Right:   rExpr,
+		}, nil
+	}
+
+	// 2. Check top-level join operator (⨝) outside parentheses/quotes.
+	if left, cond, right, ok := splitTopLevelJoin(input); ok {
+		lExpr, err := parseExpr(left)
+		if err != nil {
+			return nil, fmt.Errorf("left side of join: %w", err)
+		}
+		rExpr, err := parseExpr(right)
+		if err != nil {
+			return nil, fmt.Errorf("right side of join: %w", err)
+		}
+		return &RAExpression{
+			Type:      Join,
+			Condition: strings.TrimSpace(cond),
+			Input:     lExpr,
+			Right:     rExpr,
+		}, nil
+	}
+
+	// 3. Check leading unary RA operator (γ, σ, π, δ, τ, λ, ρ).
+	r, rLen := utf8.DecodeRuneInString(input)
+	if isUnaryOp(r) {
+		structuralParen := findStructuralParen(input, rLen)
+		if structuralParen == -1 {
+			return nil, fmt.Errorf("missing body parentheses for operator %c in %q", r, input)
+		}
+		lastParen := findMatchingParen(input, structuralParen)
+		if lastParen == -1 {
+			return nil, fmt.Errorf("unclosed parenthesis for operator %c", r)
+		}
+		// Reject trailing tokens outside the structural wrapper unless whitespace.
+		if trailing := strings.TrimSpace(input[lastParen+1:]); trailing != "" {
+			return nil, fmt.Errorf("unexpected trailing tokens %q after %c(...)", trailing, r)
+		}
+
+		rawHeader := strings.TrimSpace(input[rLen:structuralParen])
+		header := cleanHeader(rawHeader)
+		body := strings.TrimSpace(input[structuralParen+1 : lastParen])
+		if body == "" {
+			return nil, fmt.Errorf("empty body for operator %c", r)
+		}
+
+		child, err := parseExpr(body)
+		if err != nil {
+			return nil, err
+		}
+
+		switch r {
+		case 'γ':
+			colsPart, havingPart := splitHaving(header)
+			return &RAExpression{
+				Type:      Aggregate,
+				Columns:   splitColumns(colsPart),
+				Condition: havingPart,
+				Input:     child,
+			}, nil
+		case 'σ':
+			if header == "" || header == "*" {
+				header = "1=1"
+			}
+			return &RAExpression{Type: Selection, Condition: header, Input: child}, nil
+		case 'π':
+			return &RAExpression{Type: Projection, Columns: splitColumns(header), Input: child}, nil
+		case 'δ':
+			return &RAExpression{Type: Distinct, Input: child}, nil
+		case 'τ':
+			if header == "" {
+				return nil, fmt.Errorf("sort operator τ requires at least one column")
+			}
+			return &RAExpression{Type: Sort, Columns: splitColumns(header), Input: child}, nil
+		case 'λ':
+			n, err := strconv.Atoi(strings.TrimSpace(header))
+			if err != nil || n <= 0 {
+				return nil, fmt.Errorf("limit operator λ requires a positive integer, got %q", header)
+			}
+			return &RAExpression{Type: Limit, Condition: strconv.Itoa(n), Input: child}, nil
+		case 'ρ':
+			if header == "" {
+				return nil, fmt.Errorf("rename operator ρ requires an alias")
+			}
+			return &RAExpression{Type: Rename, Table: header, Input: child}, nil
+		}
+	}
+
+	// 4. Base case: plain table / relation name (must not contain unbalanced operators).
+	if strings.ContainsAny(input, "γσπδτλρ∪∩−") {
+		return nil, fmt.Errorf("malformed expression near %q", input)
+	}
+	tbl := cleanTableName(input)
+	if tbl == "" {
+		return nil, fmt.Errorf("empty relation name")
+	}
+	return &RAExpression{Type: Relation, Table: tbl}, nil
+}
+
+func isUnaryOp(r rune) bool {
+	switch r {
+	case 'γ', 'σ', 'π', 'δ', 'τ', 'λ', 'ρ':
+		return true
+	default:
+		return false
+	}
+}
+
+// cleanHeader preserves valid SQL tokens including string literals ('...'), numbers,
+// comparison/math operators, wildcards, dots, underscores, commas, and spaces.
+func cleanHeader(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	inSingle := false
+	inDouble := false
+	for _, r := range s {
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+			b.WriteRune(r)
+			continue
+		}
+		if r == '"' && !inSingle {
+			inDouble = !inDouble
+			b.WriteRune(r)
+			continue
+		}
+		if inSingle || inDouble {
+			b.WriteRune(r)
+			continue
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			strings.ContainsRune(" ><=!*._(),+-/%:", r) {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func cleanTableName(s string) string {
+	s = strings.Trim(s, "() \t\n\r")
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			strings.ContainsRune("_.\"` ", r) {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func stripOuterParens(s string) string {
+	for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		if findMatchingParen(s, 0) == len(s)-1 {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		} else {
 			break
 		}
 	}
-
-	// Base Case: No unary operator found — could be a table name, or a join expression.
-	if opIdx == -1 {
-		return parseTableOrJoin(input)
-	}
-
-	// Find the OUTERMOST opening paren after the operator.
-	// We must skip parens that belong to function calls in the header (e.g. count(*), sum(x)).
-	// Strategy: scan forward from opIdx, track depth. The first paren at depth=0 that is
-	// followed eventually by the rest of the RA body is the structural paren.
-	// Simpler reliable approach: find the last '(' before the first RA-operator-like content,
-	// by scanning for the paren that, when we look at what's inside, contains RA operators
-	// or table names — i.e. it's the structural wrapper, not a function call paren.
-	//
-	// Reliable rule: the structural paren is the LAST '(' in the header+body region
-	// that has a matching ')' at the very end of the expression.
-	structuralParen := findStructuralParen(input, opIdx)
-	if structuralParen == -1 {
-		return &RAExpression{Type: Relation, Table: formatTableSource(input)}
-	}
-
-	lastParen := findMatchingParen(input, structuralParen)
-	if lastParen == -1 {
-		lastParen = strings.LastIndex(input, ")")
-	}
-	if lastParen == -1 {
-		return &RAExpression{Type: Relation, Table: formatTableSource(input)}
-	}
-
-	rawHeader := strings.TrimSpace(input[opIdx+1 : structuralParen])
-	header := clean(rawHeader)
-	body := strings.TrimSpace(input[structuralParen+1 : lastParen])
-
-	switch op {
-	case 'γ':
-		return &RAExpression{Type: Aggregate, Columns: splitColumns(header), Input: ParseRA(body)}
-	case 'σ':
-		if header == "" || header == "*" {
-			header = "1=1"
-		}
-		return &RAExpression{Type: Selection, Condition: header, Input: ParseRA(body)}
-	case 'π':
-		return &RAExpression{Type: Projection, Columns: splitColumns(header), Input: ParseRA(body)}
-	}
-
-	return &RAExpression{Type: Relation, Table: formatTableSource(input)}
+	return s
 }
 
-// findStructuralParen finds the opening paren that wraps the RA body (not a function-call paren).
-// It scans from the operator forward and returns the index of the paren whose matching close
-// is the last ')' in the entire expression — that is the structural wrapper.
+func validateBalancedParens(s string) error {
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if r == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			if r == '(' {
+				depth++
+			} else if r == ')' {
+				depth--
+				if depth < 0 {
+					return fmt.Errorf("unexpected ')' at position %d", i)
+				}
+			}
+		}
+		i += w
+	}
+	if inSingle || inDouble {
+		return fmt.Errorf("unclosed string literal")
+	}
+	if depth != 0 {
+		return fmt.Errorf("unclosed '(' (%d unclosed)", depth)
+	}
+	return nil
+}
+
+// findStructuralParen finds the opening '(' whose matching ')' is the final ')' of the expression.
 func findStructuralParen(s string, fromIdx int) int {
 	lastClose := strings.LastIndex(s, ")")
 	if lastClose == -1 {
 		return -1
 	}
-	// Walk backwards from lastClose's matching open.
-	// Try each '(' from left to right; return the one whose match == lastClose.
-	for i := fromIdx; i < len(s); i++ {
-		if s[i] == '(' {
-			match := findMatchingParen(s, i)
-			if match == lastClose {
+	inSingle := false
+	inDouble := false
+	for i := fromIdx; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if r == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble && r == '(' {
+			if match := findMatchingParen(s, i); match == lastClose {
 				return i
 			}
 		}
+		i += w
 	}
 	return -1
 }
 
-// parseTableOrJoin handles the base case: either a plain table name or a join expression.
-// Supports: "table1 ⨝ table2" and "table1 ⨝_{condition} table2"
-func parseTableOrJoin(input string) *RAExpression {
-	input = strings.Trim(input, "() ")
+// findMatchingParen finds the matching ')' for '(' at openIdx, respecting quotes.
+func findMatchingParen(s string, openIdx int) int {
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for i := openIdx; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if r == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			if r == '(' {
+				depth++
+			} else if r == ')' {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+		i += w
+	}
+	return -1
+}
 
-	joinIdx := strings.Index(input, "⨝")
-	if joinIdx == -1 {
-		return &RAExpression{Type: Relation, Table: strings.TrimSpace(input)}
+func splitTopLevelSetOp(s string) (left, kind, right string, ok bool) {
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if r == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			if r == '(' {
+				depth++
+			} else if r == ')' {
+				depth--
+			} else if depth == 0 {
+				switch r {
+				case '∪':
+					return s[:i], "UNION", s[i+w:], true
+				case '∩':
+					return s[:i], "INTERSECT", s[i+w:], true
+				case '−':
+					return s[:i], "EXCEPT", s[i+w:], true
+				}
+			}
+		}
+		i += w
+	}
+	return "", "", "", false
+}
+
+// splitTopLevelJoin splits the rightmost top-level ⨝ so multi-way joins associate left-to-right.
+func splitTopLevelJoin(s string) (left, cond, right string, ok bool) {
+	depth := 0
+	braceDepth := 0
+	inSingle := false
+	inDouble := false
+	lastJoinIdx := -1
+	joinLen := len("⨝")
+
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if r == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			switch r {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+				}
+			case '⨝':
+				if depth == 0 && braceDepth == 0 {
+					lastJoinIdx = i
+				}
+			}
+		}
+		i += w
 	}
 
-	leftPart := strings.TrimSpace(input[:joinIdx])
-	rest := strings.TrimSpace(input[joinIdx+len("⨝"):])
+	if lastJoinIdx == -1 {
+		return "", "", "", false
+	}
 
+	leftPart := strings.TrimSpace(s[:lastJoinIdx])
+	rest := strings.TrimSpace(s[lastJoinIdx+joinLen:])
 	condition := ""
 	rightPart := rest
+
 	if strings.HasPrefix(rest, "_") || strings.HasPrefix(rest, "{") {
 		condStart := strings.Index(rest, "{")
-		condEnd := strings.Index(rest, "}")
+		condEnd := findMatchingBrace(rest, condStart)
 		if condStart != -1 && condEnd != -1 {
 			condition = strings.TrimSpace(rest[condStart+1 : condEnd])
 			rightPart = strings.TrimSpace(rest[condEnd+1:])
@@ -128,39 +390,59 @@ func parseTableOrJoin(input string) *RAExpression {
 		}
 	}
 
-	return &RAExpression{
-		Type:      Join,
-		Condition: condition,
-		Input:     ParseRA(leftPart),
-		Right:     ParseRA(rightPart),
-	}
+	return leftPart, condition, rightPart, true
 }
 
-// findMatchingParen finds the closing paren index matching the opening paren at openIdx.
-func findMatchingParen(s string, openIdx int) int {
+func findMatchingBrace(s string, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != '{' {
+		return -1
+	}
 	depth := 0
-	for i, r := range s[openIdx:] {
-		if r == '(' {
+	for i := openIdx; i < len(s); i++ {
+		if s[i] == '{' {
 			depth++
-		} else if r == ')' {
+		} else if s[i] == '}' {
 			depth--
 			if depth == 0 {
-				return openIdx + i
+				return i
 			}
 		}
 	}
 	return -1
 }
 
-// formatTableSource converts a raw table string (possibly containing ⨝) to SQL JOIN syntax.
+func splitHaving(header string) (cols, having string) {
+	upper := strings.ToUpper(header)
+	// Look for top-level " HAVING " outside quotes/parens.
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if c == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			if c == '(' {
+				depth++
+			} else if c == ')' && depth > 0 {
+				depth--
+			} else if depth == 0 && strings.HasPrefix(upper[i:], " HAVING ") {
+				return strings.TrimSpace(header[:i]), strings.TrimSpace(header[i+len(" HAVING "):])
+			}
+		}
+	}
+	return header, ""
+}
+
 func formatTableSource(s string) string {
 	s = strings.Trim(s, "() ")
 	s = strings.ReplaceAll(s, "⨝", " NATURAL JOIN ")
 	return strings.TrimSpace(s)
 }
 
-// splitColumns splits a column-list string respecting parentheses,
-// so "count(*), dept" splits into ["count(*)", "dept"] not ["count(*", " dept"].
+// splitColumns splits a comma-separated list respecting parentheses and string quotes.
 func splitColumns(s string) []string {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "*" {
@@ -169,17 +451,28 @@ func splitColumns(s string) []string {
 
 	var parts []string
 	depth := 0
+	inSingle := false
+	inDouble := false
 	start := 0
-	for i, r := range s {
-		switch r {
-		case '(':
-			depth++
-		case ')':
-			depth--
-		case ',':
-			if depth == 0 {
-				parts = append(parts, strings.TrimSpace(s[start:i]))
-				start = i + 1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if c == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if !inSingle && !inDouble {
+			switch c {
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			case ',':
+				if depth == 0 {
+					parts = append(parts, strings.TrimSpace(s[start:i]))
+					start = i + 1
+				}
 			}
 		}
 	}

@@ -30,12 +30,13 @@
         <div class="scroll-hint">SCROLL TO DISCOVER</div>
     </section>
 
-    <!-- APP CONTAINER (Initially hidden/translated) -->
+    <!-- APP CONTAINER -->
     <main class="app-container" id="main-app">
         <header class="forge-header glass">
             <div class="logo-area">
                 <span class="forge-icon">⚡</span>
                 <h1 class="nav-title">THE SQL <span class="accent">FORGE</span></h1>
+                <span id="provider-badge" class="meta badge">CHECKING...</span>
             </div>
             <div class="model-selector">
                 <div class="model-option active" data-mode="standard">
@@ -46,7 +47,7 @@
                 </div>
             </div>
             <div id="feedback-controls" class="feedback-widget">
-                <span class="meta">ORPO FEEDBACK:</span>
+                <span class="meta">ORPO FEEDBACK (<span id="accuracy-val">--</span>):</span>
                 <button class="fb-btn" data-rating="2" title="Correct">✅</button>
                 <button class="fb-btn" data-rating="1" title="Partial">🟡</button>
                 <button class="fb-btn" data-rating="0" title="Wrong">❌</button>
@@ -57,9 +58,9 @@
             <div class="input-panel glass">
                 <div class="panel-header">
                     <h3>NATURAL LANGUAGE INPUT</h3>
-                    <span class="status-dot"></span>
+                    <span id="dialect-badge" class="meta">DB: --</span>
                 </div>
-                <textarea id="question-input" placeholder="e.g., Show me the names of all employees who joined in 2023..."></textarea>
+                <textarea id="question-input" placeholder="e.g., Show me the names of all employees with salary above 70000..."></textarea>
                 <div class="input-actions">
                     <button id="forge-btn" class="primary-btn">
                         <span>TRANSMUTE QUERY</span>
@@ -76,6 +77,16 @@
                 </div>
                 <div id="schema-list" class="jetbrains">
                     No tables detected.
+                </div>
+            </div>
+
+            <div class="benchmarks-panel glass">
+                <div class="panel-header">
+                    <h3>AGENT TRACE &amp; RETRIEVAL</h3>
+                    <span id="trace-status" class="meta">IDLE</span>
+                </div>
+                <div id="trace-panel" class="jetbrains trace-box">
+                    Run a query to inspect retrieved tables and tool-call verification steps.
                 </div>
             </div>
 
@@ -103,7 +114,7 @@
                     <div class="panel-header">
                         <h3>GENERATED SQL</h3>
                         <div class="sql-action-bar">
-                            <button id="execute-btn" class="secondary-btn plasma-btn" disabled>EXECUTE ON PGSQL</button>
+                            <button id="execute-btn" class="secondary-btn plasma-btn" disabled>EXECUTE SQL</button>
                             <button id="copy-sql" class="icon-btn" title="Copy SQL">📋</button>
                         </div>
                     </div>

@@ -1,4 +1,5 @@
 
+import os
 import torch
 for i in range(1, 9):
     attr = f"int{i}"
@@ -8,9 +9,9 @@ for i in range(1, 9):
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
 
-LORA_PATH   = "final_model_lora"
-OUTPUT_PATH = "final_model_merged"
-BASE_MODEL = "unsloth/Llama-3.2-1B"
+LORA_PATH   = os.environ.get("LORA_PATH", "final_model_lora")
+OUTPUT_PATH = os.environ.get("OUTPUT_PATH", "final_model_merged")
+BASE_MODEL  = os.environ.get("BASE_MODEL", "unsloth/Qwen2.5-Coder-1.5B-bnb-4bit")
 
 print(f"Loading base model in fp16: {BASE_MODEL}")
 tokenizer = AutoTokenizer.from_pretrained(LORA_PATH)

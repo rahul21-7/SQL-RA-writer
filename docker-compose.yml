@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: mysecretpassword
+      POSTGRES_DB: myproject
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d myproject"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  sql-forge:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      PORT: "8080"
+      OPEN_BROWSER: "false"
+      DB_DRIVER: postgres
+      DB_DIALECT: postgres
+      DB_DSN: "host=postgres port=5432 user=postgres password=mysecretpassword dbname=myproject sslmode=disable"
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:

@@ -3,7 +3,6 @@ const crystalGroup = new THREE.Group();
 
 const SQL_KEYWORDS = ["SELECT", "FROM", "WHERE", "JOIN", "GROUP BY", "ORDER BY", "COUNT", "SUM", "RA", "π", "σ", "γ", "⨝"];
 
-// Initialization of the 3D Experience
 function initThree() {
     const container = document.getElementById('canvas-container');
     scene = new THREE.Scene();
@@ -41,7 +40,7 @@ function initThree() {
         shininess: 100
     });
 
-    for(let i=0; i<3; i++) {
+    for (let i = 0; i < 3; i++) {
         const c = new THREE.Mesh(cylinderGeom, cylinderMat);
         c.position.y = (i - 1) * 1.8;
         dataCore.add(c);
@@ -59,16 +58,16 @@ function initThree() {
         const texture = new THREE.CanvasTexture(canvas);
         const spriteMat = new THREE.SpriteMaterial({ map: texture, transparent: true });
         const sprite = new THREE.Sprite(spriteMat);
-        
+
         const angle = (index / SQL_KEYWORDS.length) * Math.PI * 2;
         const radius = 8 + Math.random() * 2;
         sprite.position.set(Math.cos(angle) * radius, (Math.random() - 0.5) * 5, Math.sin(angle) * radius);
         sprite.scale.set(4, 1, 1);
-        
+
         sprite.userData = { angle: angle, radius: radius, speed: 0.01 + Math.random() * 0.01 };
         crystalGroup.add(sprite);
     });
-    
+
     crystalGroup.add(dataCore);
     scene.add(crystalGroup);
 
@@ -85,7 +84,7 @@ function initThree() {
 
 function animate() {
     requestAnimationFrame(animate);
-    
+
     const time = Date.now() * 0.001;
     const positions = particles.geometry.attributes.position.array;
     for (let i = 0; i < positions.length; i += 3) {
@@ -96,7 +95,7 @@ function animate() {
     particles.geometry.attributes.position.needsUpdate = true;
 
     crystalGroup.rotation.y += 0.002;
-    
+
     crystalGroup.children.forEach(child => {
         if (child.isSprite) {
             child.userData.angle += child.userData.speed;
@@ -117,25 +116,55 @@ const enterForgeBtn = document.getElementById('enter-forge');
 const forgeBtn = document.getElementById('forge-btn');
 const executeBtn = document.getElementById('execute-btn');
 const questionInput = document.getElementById('question-input');
-const feedbackWidget = document.getElementById('feedback-controls');
 const accuracyVal = document.getElementById('accuracy-val');
+const providerBadge = document.getElementById('provider-badge');
+const dialectBadge = document.getElementById('dialect-badge');
 const raOutput = document.getElementById('ra-output');
 const sqlOutput = document.getElementById('sql-output');
 const seedBtn = document.getElementById('seed-btn');
 const schemaList = document.getElementById('schema-list');
 const schemaStatus = document.getElementById('schema-status');
 const benchmarkTable = document.getElementById('benchmark-table');
+const tracePanel = document.getElementById('trace-panel');
+const traceStatus = document.getElementById('trace-status');
 
 let currentModel = "standard";
+let activeDialect = "sqlite";
 let lastGeneration = null;
 
 enterForgeBtn.onclick = () => {
     document.body.classList.add('forge-active');
     gsap.to(camera.position, { z: 18, y: 12, duration: 1.5, ease: "power2.inOut" });
     gsap.to(crystalGroup.position, { y: 10, duration: 1.5, ease: "power2.inOut" });
+    fetchHealth();
     fetchSchema();
+    fetchStats();
     fetchBenchmarks();
 };
+
+async function fetchHealth() {
+    try {
+        const resp = await fetch('/healthz');
+        const data = await resp.json();
+        if (providerBadge) {
+            providerBadge.innerText = `${(data.provider || 'local').toUpperCase()} • ${data.model || 'default'}`;
+        }
+    } catch (e) {
+        if (providerBadge) providerBadge.innerText = "OFFLINE";
+    }
+}
+
+async function fetchStats() {
+    try {
+        const resp = await fetch('/api/stats');
+        const data = await resp.json();
+        if (accuracyVal) {
+            accuracyVal.innerText = data.total > 0 ? `${data.accuracy_pct}% (${data.total})` : "0";
+        }
+    } catch (e) {
+        if (accuracyVal) accuracyVal.innerText = "--";
+    }
+}
 
 async function fetchBenchmarks() {
     try {
@@ -191,10 +220,26 @@ async function fetchSchema() {
     try {
         const resp = await fetch('/api/schema');
         const data = await resp.json();
-        schemaList.innerHTML = data.schema.replace(/\n/g, '<br>');
+        if (!resp.ok) {
+            schemaList.textContent = data.error || "Failed to scan DB.";
+            schemaStatus.innerText = "ERROR";
+            return;
+        }
+        schemaList.innerHTML = "";
+        (data.schema || "").split("\n").filter(Boolean).forEach(line => {
+            const div = document.createElement('div');
+            div.textContent = line;
+            schemaList.appendChild(div);
+        });
+        if (schemaList.childElementCount === 0) {
+            schemaList.textContent = "No tables detected.";
+        }
+        activeDialect = data.dialect || "sqlite";
+        if (dialectBadge) dialectBadge.innerText = `DB: ${activeDialect.toUpperCase()}`;
+        executeBtn.innerText = `EXECUTE (${activeDialect.toUpperCase()})`;
         schemaStatus.innerText = "ONLINE";
     } catch (e) {
-        schemaList.innerText = "Failed to scan DB.";
+        schemaList.textContent = "Failed to scan DB.";
         schemaStatus.innerText = "ERROR";
     }
 }
@@ -205,7 +250,7 @@ seedBtn.onclick = async () => {
     try {
         const resp = await fetch('/api/seed', { method: 'POST' });
         if (resp.ok) {
-            fetchSchema();
+            await fetchSchema();
         }
     } finally {
         seedBtn.disabled = false;
@@ -224,6 +269,29 @@ questionInput.oninput = () => {
     });
 };
 
+function renderTrace(data) {
+    tracePanel.innerHTML = "";
+    const tables = (data.retrieved_tables || []).join(", ") || "none";
+    const headerLine = document.createElement('div');
+    headerLine.textContent = `Provider: ${data.provider || 'local'} (${data.model || ''}) | Retrieved tables: ${tables}`;
+    tracePanel.appendChild(headerLine);
+
+    if (data.explanation) {
+        const expLine = document.createElement('div');
+        expLine.textContent = `Explanation: ${data.explanation}`;
+        tracePanel.appendChild(expLine);
+    }
+
+    const steps = data.tool_trace || [];
+    traceStatus.innerText = `${steps.length} TOOL CALLS`;
+    steps.forEach(t => {
+        const row = document.createElement('div');
+        row.className = 'trace-step';
+        row.textContent = `[Step ${t.step}] ${t.tool}(${t.args}) -> ${t.ok ? 'OK' : 'ERR'}`;
+        tracePanel.appendChild(row);
+    });
+}
+
 forgeBtn.onclick = async () => {
     const q = questionInput.value.trim();
     if (!q) return;
@@ -235,15 +303,25 @@ forgeBtn.onclick = async () => {
     try {
         const resp = await fetch('/api/query', {
             method: 'POST',
-            body: JSON.stringify({ question: q, model: currentModel, db_id: "postgres" })
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ question: q, model: currentModel, db_id: activeDialect })
         });
         const data = await resp.json();
-        raOutput.innerText = data.ra;
-        sqlOutput.innerText = data.sql;
+        if (!resp.ok || data.error) {
+            raOutput.textContent = data.error || "Query generation failed.";
+            sqlOutput.textContent = "--";
+            traceStatus.innerText = "ERROR";
+            return;
+        }
+        raOutput.textContent = data.ra;
+        sqlOutput.textContent = data.sql;
+        renderTrace(data);
         lastGeneration = { question: q, ra: data.ra, sql: data.sql };
         executeBtn.disabled = false;
         executeBtn.classList.add('ready');
         gsap.to(particles.material, { opacity: 0.6, duration: 0.2, yoyo: true, repeat: 1 });
+    } catch (e) {
+        raOutput.textContent = `Network error: ${e.message}`;
     } finally {
         document.getElementById('loader').classList.add('hidden');
     }
@@ -254,7 +332,11 @@ executeBtn.onclick = async () => {
     const sql = sqlOutput.innerText;
     document.getElementById('loader').classList.remove('hidden');
     try {
-        const resp = await fetch('/api/execute', { method: 'POST', body: JSON.stringify({ sql }) });
+        const resp = await fetch('/api/execute', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sql })
+        });
         const data = await resp.json();
         renderResults(data);
     } finally {
@@ -268,15 +350,27 @@ document.querySelectorAll('.fb-btn').forEach(btn => {
         const rating = btn.dataset.rating;
         await fetch('/api/feedback', {
             method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                question: lastGeneration.question, db_id: "postgres",
-                predicted_ra: lastGeneration.ra, generated_sql: lastGeneration.sql, rating: rating
+                question: lastGeneration.question,
+                db_id: activeDialect,
+                predicted_ra: lastGeneration.ra,
+                generated_sql: lastGeneration.sql,
+                rating: rating
             })
         });
-        
+        fetchStats();
+
         const color = rating === "2" ? 0x00ff00 : (rating === "1" ? 0xffff00 : 0xff0000);
         dataCore.children.forEach(c => {
-             gsap.to(c.material.color, { r: (color >> 16 & 255) / 255, g: (color >> 8 & 255) / 255, b: (color & 255) / 255, duration: 0.5, yoyo: true, repeat: 1 });
+            gsap.to(c.material.color, {
+                r: (color >> 16 & 255) / 255,
+                g: (color >> 8 & 255) / 255,
+                b: (color & 255) / 255,
+                duration: 0.5,
+                yoyo: true,
+                repeat: 1
+            });
         });
     };
 });
@@ -284,30 +378,43 @@ document.querySelectorAll('.fb-btn').forEach(btn => {
 function renderResults(data) {
     const head = document.getElementById('table-head');
     const body = document.getElementById('table-body');
-    head.innerHTML = ""; body.innerHTML = "";
-    
+    head.innerHTML = "";
+    body.innerHTML = "";
+
     if (data.error) {
-        body.innerHTML = `<tr><td style="color:red">Execution Error: ${data.error}</td></tr>`;
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.style.color = '#ef4444';
+        td.textContent = `Execution Error: ${data.error}`;
+        tr.appendChild(td);
+        body.appendChild(tr);
+        document.getElementById('row-count').innerText = "0 rows";
         return;
     }
 
+    const cols = data.columns || [];
+    const results = data.results || [];
+
     const hRow = document.createElement('tr');
-    data.columns.forEach(c => {
-        const th = document.createElement('th'); th.innerText = c;
+    cols.forEach(c => {
+        const th = document.createElement('th');
+        th.textContent = c;
         hRow.appendChild(th);
     });
     head.appendChild(hRow);
 
-    data.results.forEach(row => {
+    results.forEach(row => {
         const rRow = document.createElement('tr');
-        data.columns.forEach(c => {
-            const td = document.createElement('td'); 
-            td.innerText = row[c] === null ? 'NULL' : row[c];
+        cols.forEach(c => {
+            const td = document.createElement('td');
+            td.textContent = row[c] === null || row[c] === undefined ? 'NULL' : String(row[c]);
             rRow.appendChild(td);
         });
         body.appendChild(rRow);
     });
-    document.getElementById('row-count').innerText = `${data.results.length} rows`;
+    document.getElementById('row-count').innerText = data.truncated
+        ? `${results.length} rows (truncated)`
+        : `${results.length} rows`;
 }
 
 document.querySelectorAll('.model-option').forEach(opt => {

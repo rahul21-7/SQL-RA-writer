@@ -1,0 +1,21 @@
+{
+  "driver": "postgres",
+  "dsn": "host=localhost port=5432 user=postgres password=mysecretpassword dbname=myproject sslmode=disable",
+  "dialect": "postgres",
+  "db_max_open_conns": 10,
+  "db_max_idle_conns": 5,
+  "db_query_timeout_sec": 15,
+  "db_max_rows": 500,
+  "db_allow_write": false,
+  "llm_provider": "openai",
+  "llm_base_url": "https://api.openai.com/v1",
+  "llm_api_key": "",
+  "llm_model": "gpt-4o-mini",
+  "agent_max_steps": 5,
+  "agent_enable_tools": true,
+  "schema_cache_ttl_sec": 60,
+  "schema_top_k": 6,
+  "server_port": 8080,
+  "open_browser": false,
+  "cors_origin": "*"
+}

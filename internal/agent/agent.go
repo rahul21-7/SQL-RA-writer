@@ -1,37 +1,134 @@
 package agent
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
+	"regexp"
 	"strings"
+
+	"ra-sql-agent/internal/algebra"
+	"ra-sql-agent/internal/config"
+	"ra-sql-agent/internal/db"
+	"ra-sql-agent/internal/retrieval"
 )
 
-type completionRequest struct {
-	Model       string  `json:"model"`
-	Prompt      string  `json:"prompt"`
-	MaxTokens   int     `json:"max_tokens"`
-	Temperature float64 `json:"temperature"`
-	Stop        string  `json:"stop,omitempty"`
+// GenerateRequest describes a natural-language query translation request.
+type GenerateRequest struct {
+	Question string
+	DBID     string
+	Mode     string // "standard", "frozen", or provider override
+	Schema   string // Optional fallback schema string when no DB store is attached
 }
 
-type completionResponse struct {
-	Choices []struct {
-		Text string `json:"text"`
-	} `json:"choices"`
+// GenerateResult contains the generated RA, compiled SQL, retrieval info, and tool trace.
+type GenerateResult struct {
+	RA              string           `json:"ra"`
+	SQL             string           `json:"sql"`
+	Explanation     string           `json:"explanation,omitempty"`
+	RetrievedTables []string         `json:"retrieved_tables,omitempty"`
+	ToolTrace       []ToolTraceEntry `json:"tool_trace,omitempty"`
+	Provider        string           `json:"provider"`
+	Model           string           `json:"model"`
+	Warnings        []string         `json:"warnings,omitempty"`
 }
 
-// PredictRA communicates with the local AI server to translate natural language into Relational Algebra.
-func PredictRA(question, dbID, schemaInfo, mode string) (string, error) {
-	// Specialized instructions for different forge intensities
-	instruction := "Convert the natural language question to Relational Algebra."
-	if mode == "frozen" {
-		instruction = "[CORE_STABILIZED] Convert the question to high-precision Relational Algebra logic."
+// Agent orchestrates schema retrieval, LLM inference (online or local), tool calling, and RA compilation.
+type Agent struct {
+	cfg       *config.Config
+	provider  Provider
+	store     *db.Store
+	retriever *retrieval.Retriever
+}
+
+// NewAgent builds an Agent wired to a Provider, DB Store (optional), and Schema Retriever.
+func NewAgent(cfg *config.Config, provider Provider, store *db.Store, retriever *retrieval.Retriever) *Agent {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+		config.ResolveDefaults(cfg)
+	}
+	if provider == nil {
+		provider = NewProvider(cfg)
+	}
+	if retriever == nil {
+		retriever = retrieval.NewRetriever(retrieval.EmbeddingConfig{
+			BaseURL: cfg.EmbeddingBaseURL,
+			APIKey:  cfg.EmbeddingAPIKey,
+			Model:   cfg.EmbeddingModel,
+		})
+	}
+	return &Agent{
+		cfg:       cfg,
+		provider:  provider,
+		store:     store,
+		retriever: retriever,
+	}
+}
+
+// GenerateQuery translates a natural-language question into validated Relational Algebra and SQL.
+func (a *Agent) GenerateQuery(ctx context.Context, req GenerateRequest) (*GenerateResult, error) {
+	if strings.TrimSpace(req.Question) == "" {
+		return nil, fmt.Errorf("question cannot be empty")
 	}
 
-	promptTemplate := `### Instruction:
+	var fullSchema *db.DatabaseSchema
+	var err error
+	if a.store != nil {
+		fullSchema, err = a.store.GetSchema(ctx)
+		if err != nil {
+			fullSchema = nil
+		}
+	}
+
+	// Select top-K relevant tables (with 1-hop FK neighbors) when structured schema is available.
+	var retrieved []db.TableInfo
+	var retrievedNames []string
+	schemaPrompt := req.Schema
+	if fullSchema != nil && len(fullSchema.Tables) > 0 {
+		retrieved = a.retriever.RetrieveTables(ctx, req.Question, fullSchema, a.cfg.SchemaTopK)
+		for _, t := range retrieved {
+			retrievedNames = append(retrievedNames, t.Name)
+		}
+		if a.provider.Name() == "local" && !a.cfg.AgentEnableTools {
+			schemaPrompt = (&db.DatabaseSchema{Dialect: fullSchema.Dialect, Tables: retrieved}).FormatCompact()
+		} else {
+			schemaPrompt = db.FormatTablesRich(retrieved)
+		}
+	}
+
+	// Legacy single-shot path for fine-tuned local completion models without tool calling.
+	if a.provider.Name() == "local" && !a.cfg.AgentEnableTools {
+		ra, err := a.runLegacySingleShot(ctx, req, schemaPrompt)
+		if err != nil {
+			return nil, err
+		}
+		parsed := algebra.ParseRA(ra)
+		sqlStr := parsed.ToSQL()
+		if a.store != nil {
+			sqlStr = db.NormalizeSQL(sqlStr, a.store.Dialect())
+		}
+		return &GenerateResult{
+			RA:              parsed.String(),
+			SQL:             sqlStr,
+			RetrievedTables: retrievedNames,
+			Provider:        a.provider.Name(),
+			Model:           a.provider.Model(),
+		}, nil
+	}
+
+	return a.runToolLoop(ctx, req, fullSchema, schemaPrompt, retrievedNames)
+}
+
+func (a *Agent) runLegacySingleShot(ctx context.Context, req GenerateRequest, schemaInfo string) (string, error) {
+	instruction := "Convert the natural language question to Relational Algebra."
+	if req.Mode == "frozen" {
+		instruction = "[CORE_STABILIZED] Convert the question to high-precision Relational Algebra logic."
+	}
+	dbID := req.DBID
+	if dbID == "" && a.store != nil {
+		dbID = a.store.Dialect()
+	}
+	prompt := fmt.Sprintf(`### Instruction:
 %s
 IMPORTANT: ONLY use tables and columns listed in the Schema. Do not hallucinate.
 
@@ -41,52 +138,239 @@ Database: %s
 Schema: %s
 
 ### Response:
-RA: `
+RA: `, instruction, req.Question, dbID, schemaInfo)
 
-	fullPrompt := fmt.Sprintf(promptTemplate, instruction, question, dbID, schemaInfo)
-
-	reqBody := completionRequest{
-		Model:       "ra-sql-model",
-		Prompt:      fullPrompt,
+	resp, err := a.provider.Chat(ctx, ChatRequest{
+		Model:       a.provider.Model(),
+		Messages:    []Message{{Role: "user", Content: prompt}},
 		MaxTokens:   128,
 		Temperature: 0.1,
-		Stop:        "\n",
-	}
-
-	bodyBytes, _ := json.Marshal(reqBody)
-	resp, err := http.Post("http://localhost:8000/v1/completions", "application/json", bytes.NewReader(bodyBytes))
+	})
 	if err != nil {
-		return "", fmt.Errorf("AI server unreachable: %v", err)
+		return "", err
 	}
-	defer resp.Body.Close()
+	return extractRAFromText(resp.Content), nil
+}
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("AI server error (Status %d)", resp.StatusCode)
+func (a *Agent) runToolLoop(
+	ctx context.Context,
+	req GenerateRequest,
+	fullSchema *db.DatabaseSchema,
+	schemaPrompt string,
+	retrievedNames []string,
+) (*GenerateResult, error) {
+	dialect := req.DBID
+	if a.store != nil {
+		dialect = a.store.Dialect()
+	}
+	if dialect == "" {
+		dialect = "sql"
 	}
 
-	var completionResp completionResponse
-	if err := json.NewDecoder(resp.Body).Decode(&completionResp); err != nil || len(completionResp.Choices) == 0 {
-		return "", fmt.Errorf("invalid AI response")
+	systemPrompt := buildAgentSystemPrompt(dialect, req.Mode)
+	userPrompt := fmt.Sprintf(
+		"Question: %s\n\nRelevant Retrieved Schema:\n%s\nUse tools if you need additional tables or sample column values, call validate_ra to verify your Relational Algebra compiles and passes EXPLAIN, and then return your final JSON response {\"ra\": \"...\", \"explanation\": \"...\"}.",
+		req.Question,
+		schemaPrompt,
+	)
+
+	messages := []Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
 	}
 
-	raw := completionResp.Choices[0].Text
-	
-	// Post-processing to extract valid RA logic
-	clean := strings.ReplaceAll(raw, "\r\n", "\n")
-	clean = strings.TrimPrefix(strings.TrimSpace(clean), "RA:")
-	clean = strings.TrimSpace(clean)
+	var tools []ToolDefinition
+	if a.cfg.AgentEnableTools {
+		tools = agentTools()
+	}
 
-	lines := strings.Split(clean, "\n")
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.ContainsAny(trimmed, "γσπ⨝") {
-			return trimmed, nil
+	executor := &toolExecutor{
+		store:  a.store,
+		schema: fullSchema,
+	}
+
+	maxSteps := a.cfg.AgentMaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 5
+	}
+
+	var trace []ToolTraceEntry
+	var lastValidatedRA string
+	var lastValidatedSQL string
+	var finalContent string
+
+	for step := 1; step <= maxSteps; step++ {
+		resp, err := a.provider.Chat(ctx, ChatRequest{
+			Model:       a.provider.Model(),
+			Messages:    messages,
+			Tools:       tools,
+			MaxTokens:   a.cfg.LLMMaxTokens,
+			Temperature: a.cfg.LLMTemperature,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		if len(resp.ToolCalls) == 0 {
+			finalContent = resp.Content
+			break
+		}
+
+		messages = append(messages, Message{
+			Role:      "assistant",
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
+
+		for _, tc := range resp.ToolCalls {
+			toolOut, ok := executor.execute(ctx, tc.Name, tc.Arguments)
+			trace = append(trace, ToolTraceEntry{
+				Step:   step,
+				Tool:   tc.Name,
+				Args:   tc.Arguments,
+				Result: toolOut,
+				OK:     ok,
+			})
+			if tc.Name == "validate_ra" && ok {
+				var v struct {
+					NormalizedRA string `json:"normalized_ra"`
+					SQL          string `json:"sql"`
+				}
+				if json.Unmarshal([]byte(toolOut), &v) == nil && v.NormalizedRA != "" {
+					lastValidatedRA = v.NormalizedRA
+					lastValidatedSQL = v.SQL
+				}
+			}
+			messages = append(messages, Message{
+				Role:       "tool",
+				Name:       tc.Name,
+				ToolCallID: tc.ID,
+				Content:    toolOut,
+			})
 		}
 	}
 
-	if len(lines) > 0 {
-		return strings.TrimSpace(lines[0]), nil
+	raStr, explanation := parseStructuredAnswer(finalContent)
+	if raStr == "" && lastValidatedRA != "" {
+		raStr = lastValidatedRA
+	}
+	if raStr == "" {
+		return nil, fmt.Errorf("agent failed to produce a relational algebra expression")
 	}
 
-	return clean, nil
+	var warnings []string
+	expr, parseErr := algebra.ParseRAStrict(raStr)
+	if parseErr != nil {
+		if lastValidatedRA != "" {
+			warnings = append(warnings, fmt.Sprintf("fell back to last validated RA after final parse warning: %v", parseErr))
+			expr = algebra.ParseRA(lastValidatedRA)
+		} else {
+			warnings = append(warnings, fmt.Sprintf("RA parse warning: %v", parseErr))
+			expr = algebra.ParseRA(raStr)
+		}
+	}
+
+	sqlStr := expr.ToSQL()
+	if lastValidatedSQL != "" && expr.String() == lastValidatedRA {
+		sqlStr = lastValidatedSQL
+	} else if a.store != nil {
+		sqlStr = db.NormalizeSQL(sqlStr, a.store.Dialect())
+	}
+
+	return &GenerateResult{
+		RA:              expr.String(),
+		SQL:             sqlStr,
+		Explanation:     explanation,
+		RetrievedTables: retrievedNames,
+		ToolTrace:       trace,
+		Provider:        a.provider.Name(),
+		Model:           a.provider.Model(),
+		Warnings:        warnings,
+	}, nil
+}
+
+func buildAgentSystemPrompt(dialect, mode string) string {
+	extra := ""
+	if mode == "frozen" {
+		extra = "\nPrecision Mode: Be strictly faithful to schema column names and foreign keys; never guess columns."
+	}
+	return fmt.Sprintf(`You are an expert Relational Algebra & SQL compiler assistant for %s.
+Translate the user's natural-language question into an exact Relational Algebra (RA) expression using ONLY tables and columns from the schema.%s
+
+Supported RA Grammar:
+- Projection: π col1, col2 (expr)
+- Selection: σ condition (expr)   [e.g., σ salary > 70000 AND name = 'Alice' (employees)]
+- Aggregation: γ group_col, count(*) (expr)  or  γ dept_id, count(*) HAVING count(*) > 1 (employees)
+- Join: (left ⨝_{left.col = right.col} right)  or  (left ⨝ right) for natural join
+- Distinct: δ (π col (expr))
+- Sort (ORDER BY): τ col DESC (expr)
+- Limit: λ 10 (expr)
+- Rename: ρ alias (expr)
+- Set Operations: (expr1) ∪ (expr2), (expr1) ∩ (expr2), (expr1) − (expr2)
+
+Workflow:
+1. Inspect the Retrieved Schema. If you need other tables, call list_tables / get_table_schema. If a filter value format is ambiguous, call sample_column_values.
+2. Call validate_ra with your candidate RA expression to verify syntax and SQL EXPLAIN against the live database. If it returns an error, fix the RA and re-validate.
+3. Once validated, reply with JSON: {"ra": "<validated RA>", "explanation": "<1-sentence summary>"}.`, dialect, extra)
+}
+
+var raLineRe = regexp.MustCompile(`(?i)^RA:\s*`)
+
+func parseStructuredAnswer(raw string) (ra string, explanation string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	if idx := strings.Index(trimmed, "```"); idx != -1 {
+		cleaned := strings.TrimPrefix(trimmed, "```json")
+		cleaned = strings.TrimPrefix(cleaned, "```")
+		if end := strings.LastIndex(cleaned, "```"); end != -1 {
+			trimmed = strings.TrimSpace(cleaned[:end])
+		}
+	}
+	var obj struct {
+		RA          string `json:"ra"`
+		Explanation string `json:"explanation"`
+	}
+	if strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &obj) == nil && obj.RA != "" {
+		return strings.TrimSpace(obj.RA), strings.TrimSpace(obj.Explanation)
+	}
+	return extractRAFromText(raw), ""
+}
+
+func extractRAFromText(raw string) string {
+	clean := strings.ReplaceAll(raw, "\r\n", "\n")
+	clean = strings.TrimSpace(raLineRe.ReplaceAllString(strings.TrimSpace(clean), ""))
+	lines := strings.Split(clean, "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(raLineRe.ReplaceAllString(strings.TrimSpace(line), ""))
+		if strings.ContainsAny(trimmed, "γσπ⨝δτλρ∪∩−") {
+			return trimmed
+		}
+	}
+	if len(lines) > 0 {
+		return strings.TrimSpace(lines[0])
+	}
+	return clean
+}
+
+// PredictRA preserves the legacy single-function API used by CLI mode and existing callers.
+func PredictRA(question, dbID, schemaInfo, mode string) (string, error) {
+	cfg, err := config.Load("./config.json")
+	if err != nil {
+		cfg = config.DefaultConfig()
+		config.ResolveDefaults(cfg)
+	}
+	cfg.AgentEnableTools = false
+	ag := NewAgent(cfg, nil, nil, nil)
+	res, err := ag.GenerateQuery(context.Background(), GenerateRequest{
+		Question: question,
+		DBID:     dbID,
+		Mode:     mode,
+		Schema:   schemaInfo,
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.RA, nil
 }

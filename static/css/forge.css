@@ -340,6 +340,44 @@ textarea {
 
 .hidden { display: none !important; }
 
+.badge {
+    font-size: 0.72rem;
+    letter-spacing: 1px;
+    padding: 0.25rem 0.65rem;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: rgba(16, 185, 129, 0.12);
+    color: var(--secondary);
+    margin-left: 0.75rem;
+}
+
+.trace-box {
+    font-size: 0.85rem;
+    line-height: 1.6;
+    opacity: 0.9;
+}
+
+.trace-step {
+    padding: 0.25rem 0;
+    border-bottom: 1px solid rgba(52, 211, 153, 0.08);
+    word-break: break-word;
+}
+
+.table-scroll {
+    overflow-x: auto;
+}
+
+#results-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+#results-table th, #results-table td {
+    padding: 0.75rem 1rem;
+    text-align: left;
+    border-bottom: 1px solid var(--glass-border);
+}
+
 @media (max-width: 1000px) {
     .output-grid { grid-template-columns: 1fr; }
 }
