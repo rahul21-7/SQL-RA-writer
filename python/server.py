@@ -1,19 +1,11 @@
 import os
 import sys
 import threading
-import torch
-
-# Windows compatibility patch — must come before any other torch-dependent imports
-for i in range(1, 9):
-    attr = f"int{i}"
-    if not hasattr(torch, attr):
-        setattr(torch, attr, torch.int8)
 
 PYTHON_DIR = os.path.dirname(os.path.abspath(__file__))
 if PYTHON_DIR not in sys.path:
     sys.path.insert(0, PYTHON_DIR)
 
-from transformers import AutoModelForCausalLM, AutoTokenizer
 from graph_pipeline import build_ra_graph
 
 try:
@@ -36,6 +28,17 @@ _load_lock = threading.Lock()
 _gen_lock = threading.Lock()
 
 
+def _import_torch_and_transformers():
+    """Import torch (with Windows int patch) and transformers lazily for lightweight CI/tests."""
+    import torch
+    for i in range(1, 9):
+        attr = f"int{i}"
+        if not hasattr(torch, attr):
+            setattr(torch, attr, torch.int8)
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    return torch, AutoModelForCausalLM, AutoTokenizer
+
+
 def load_model(model_path: str | None = None):
     """Load the fine-tuned Llama-3.2-1B (or configured) model lazily and thread-safely."""
     global _model, _tokenizer
@@ -43,6 +46,7 @@ def load_model(model_path: str | None = None):
         return _model, _tokenizer
     with _load_lock:
         if _model is None or _tokenizer is None:
+            torch, AutoModelForCausalLM, AutoTokenizer = _import_torch_and_transformers()
             target = model_path or MERGED_MODEL_PATH
             print(f"Loading model from '{target}' ...")
             _tokenizer = AutoTokenizer.from_pretrained(target)
@@ -58,6 +62,7 @@ def load_model(model_path: str | None = None):
 
 def generate_ra(prompt: str, max_tokens: int = 128, temperature: float = 0.1) -> str:
     """Run local Transformers inference with thread locking."""
+    import torch
     model, tokenizer = load_model()
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
     do_sample = temperature is not None and temperature > 0.15
