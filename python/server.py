@@ -10,7 +10,6 @@ from graph_pipeline import build_ra_graph
 
 try:
     from fastapi import FastAPI, HTTPException, Header
-    import uvicorn
     HAS_FASTAPI = True
 except ImportError:
     from flask import Flask, request, jsonify
@@ -182,6 +181,7 @@ if HAS_FASTAPI:
         }
 
     if __name__ == "__main__":
+        import uvicorn
         load_model()
         print(f"RA AI Server (FastAPI + LangGraph) online at http://{HOST}:{PORT}")
         uvicorn.run(app, host=HOST, port=PORT, workers=1)
