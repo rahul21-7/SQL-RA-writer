@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"ra-sql-agent/internal/algebra"
 	"ra-sql-agent/internal/config"
@@ -96,6 +99,13 @@ func (a *Agent) GenerateQuery(ctx context.Context, req GenerateRequest) (*Genera
 		}
 	}
 
+	// Local LangGraph + LangChain multi-step validation path (with legacy fallback).
+	if a.provider.Name() == "local" && a.cfg.AgentEnableTools {
+		if res, ok, err := a.runLocalLangGraph(ctx, req, schemaPrompt, retrievedNames); ok {
+			return res, err
+		}
+	}
+
 	// Legacy single-shot path for fine-tuned local completion models without tool calling.
 	if a.provider.Name() == "local" && !a.cfg.AgentEnableTools {
 		ra, err := a.runLegacySingleShot(ctx, req, schemaPrompt)
@@ -117,6 +127,136 @@ func (a *Agent) GenerateQuery(ctx context.Context, req GenerateRequest) (*Genera
 	}
 
 	return a.runToolLoop(ctx, req, fullSchema, schemaPrompt, retrievedNames)
+}
+
+func (a *Agent) runLocalLangGraph(
+	ctx context.Context,
+	req GenerateRequest,
+	schemaPrompt string,
+	retrievedNames []string,
+) (*GenerateResult, bool, error) {
+	baseURL := strings.TrimRight(a.cfg.LLMBaseURL, "/")
+	if baseURL == "" {
+		baseURL = "http://localhost:8000/v1"
+	}
+
+	dbID := req.DBID
+	dbPath := ""
+	if a.store != nil {
+		if dbID == "" {
+			dbID = a.store.Dialect()
+		}
+		if a.cfg.Dialect == "sqlite" && a.cfg.DSN != "" && a.cfg.DSN != ":memory:" {
+			dbPath = a.cfg.DSN
+		}
+	}
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"question":     req.Question,
+		"db_id":        dbID,
+		"schema":       schemaPrompt,
+		"db_path":      dbPath,
+		"mode":         req.Mode,
+		"max_attempts": a.cfg.AgentMaxSteps,
+	})
+
+	timeout := time.Duration(a.cfg.LLMTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/agent/query", bytes.NewReader(payload))
+	if err != nil {
+		return nil, true, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if a.cfg.LLMAPIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.LLMAPIKey)
+	}
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, true, fmt.Errorf("local LangGraph server unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Gracefully fall back if a legacy completion-only server doesn't expose /v1/agent/query.
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, true, fmt.Errorf("local LangGraph server returned HTTP %d", resp.StatusCode)
+	}
+
+	var graphResp struct {
+		RA               string                   `json:"ra"`
+		SQL              string                   `json:"sql"`
+		Complexity       string                   `json:"complexity"`
+		Valid            bool                     `json:"valid"`
+		Attempts         int                      `json:"attempts"`
+		RelevantTables   []string                 `json:"relevant_tables"`
+		ValidationErrors []string                 `json:"validation_errors"`
+		Trace            []map[string]interface{} `json:"trace"`
+		Model            string                   `json:"model"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&graphResp); err != nil {
+		return nil, true, fmt.Errorf("invalid LangGraph response: %w", err)
+	}
+
+	raStr := extractRAFromText(graphResp.RA)
+	if raStr == "" {
+		return nil, true, fmt.Errorf("LangGraph returned empty RA expression")
+	}
+
+	var warnings []string
+	expr, parseErr := algebra.ParseRAStrict(raStr)
+	if parseErr != nil {
+		warnings = append(warnings, fmt.Sprintf("RA parse warning: %v", parseErr))
+		expr = algebra.ParseRA(raStr)
+	}
+	warnings = append(warnings, graphResp.ValidationErrors...)
+
+	sqlStr := expr.ToSQL()
+	if a.store != nil {
+		sqlStr = db.NormalizeSQL(sqlStr, a.store.Dialect())
+	}
+
+	var toolTrace []ToolTraceEntry
+	for idx, entry := range graphResp.Trace {
+		stepName, _ := entry["step"].(string)
+		rawBytes, _ := json.Marshal(entry)
+		ok := true
+		if b, exists := entry["ok"].(bool); exists {
+			ok = b
+		}
+		toolTrace = append(toolTrace, ToolTraceEntry{
+			Step:   idx + 1,
+			Tool:   "langgraph:" + stepName,
+			Args:   fmt.Sprintf("complexity=%s attempt=%d", graphResp.Complexity, graphResp.Attempts),
+			Result: string(rawBytes),
+			OK:     ok,
+		})
+	}
+
+	tables := retrievedNames
+	if len(tables) == 0 {
+		tables = graphResp.RelevantTables
+	}
+	modelName := a.provider.Model()
+	if graphResp.Model != "" {
+		modelName = graphResp.Model
+	}
+
+	return &GenerateResult{
+		RA:              expr.String(),
+		SQL:             sqlStr,
+		Explanation:     fmt.Sprintf("LangGraph (%s route, %d attempt(s))", graphResp.Complexity, graphResp.Attempts),
+		RetrievedTables: tables,
+		ToolTrace:       toolTrace,
+		Provider:        a.provider.Name(),
+		Model:           modelName,
+		Warnings:        warnings,
+	}, true, nil
 }
 
 func (a *Agent) runLegacySingleShot(ctx context.Context, req GenerateRequest, schemaInfo string) (string, error) {

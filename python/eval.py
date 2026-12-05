@@ -19,9 +19,21 @@ import requests
 import argparse
 from datetime import datetime
 
+PYTHON_DIR = os.path.dirname(os.path.abspath(__file__))
+if PYTHON_DIR not in sys.path:
+    sys.path.insert(0, PYTHON_DIR)
+
+from graph_pipeline import (
+    compile_ra_to_sql,
+    parse_schema_catalog,
+    validate_sql_schema_conformance,
+    RAParseError,
+)
+
 # ─── Config ──────────────────────────────────────────────────────────────────
 SERVER_URL     = "http://localhost:8000/v1/completions"
-DEV_DATA_PATH  = "data/train_spider.json"   # use dev_spider.json if you have it
+AGENT_URL      = "http://localhost:8000/v1/agent/query"
+DEV_DATA_PATH  = "data/dev.json" if os.path.exists("data/dev.json") else "data/train_spider.json"
 TABLES_PATH    = "data/tables.json"
 DB_BASE_PATH   = "data/database"
 
@@ -145,12 +157,16 @@ def _to_sql(node):
 
 def ra_to_sql(ra_string):
     ra_string = re.sub(r'^RA:\s*', '', ra_string.strip()).strip()
-    if not ra_string: return None
-    try:
-        sql = _to_sql(_parse(ra_string))
-        return sql if sql.strip().upper().startswith("SELECT") else None
-    except Exception:
+    if not ra_string:
         return None
+    try:
+        return compile_ra_to_sql(ra_string)
+    except RAParseError:
+        try:
+            sql = _to_sql(_parse(ra_string))
+            return sql if sql.strip().upper().startswith("SELECT") else None
+        except Exception:
+            return None
 
 # ─── Execution ────────────────────────────────────────────────────────────────
 def execute_sql(db_id, sql):
@@ -181,23 +197,40 @@ def call_model(question, db_id, schema):
     except Exception as e:
         return f"ERROR: {e}"
 
+def call_langgraph_agent(question, db_id, schema):
+    db_path = os.path.join(DB_BASE_PATH, db_id, f"{db_id}.sqlite")
+    try:
+        resp = requests.post(AGENT_URL, json={
+            "question": question,
+            "db_id": db_id,
+            "schema": schema,
+            "db_path": db_path if os.path.exists(db_path) else "",
+        }, timeout=45)
+        data = resp.json()
+        return data.get("ra", ""), data.get("sql")
+    except Exception:
+        return call_model(question, db_id, schema), None
+
 # ─── Metrics ─────────────────────────────────────────────────────────────────
 class Metrics:
     def __init__(self, name):
-        self.name        = name
-        self.total       = 0
-        self.exact_match = 0   # SQL result matches gold exactly
-        self.exec_ok     = 0   # SQL executed without error
-        self.parse_ok    = 0   # RA parsed to valid SQL
-        self.ra_valid    = 0   # output contains RA operators
-        self.errors      = []
+        self.name               = name
+        self.total              = 0
+        self.exact_match        = 0   # SQL result matches gold exactly
+        self.exec_ok            = 0   # SQL executed without error
+        self.parse_ok           = 0   # RA parsed to valid SQL
+        self.ra_valid           = 0   # output contains RA operators
+        self.schema_conformance = 0   # SQL tables & columns conform to schema
+        self.errors             = []
 
-    def record(self, ra, sql, result, gold_result, error=None):
+    def record(self, ra, sql, result, gold_result, schema_ok=False, error=None):
         self.total += 1
-        if any(op in (ra or '') for op in ('γ','σ','π','⨝')):
+        if any(op in (ra or '') for op in ('γ','σ','π','⨝','δ','τ','λ','ρ','∪','∩','−')):
             self.ra_valid += 1
         if sql:
             self.parse_ok += 1
+        if schema_ok:
+            self.schema_conformance += 1
         if result is not None:
             self.exec_ok += 1
         if result is not None and gold_result is not None and result == gold_result:
@@ -208,28 +241,30 @@ class Metrics:
     def summary(self):
         t = self.total or 1
         return {
-            "model":           self.name,
-            "total":           self.total,
-            "exact_match":     self.exact_match,
-            "exact_match_pct": round(100 * self.exact_match / t, 1),
-            "exec_accuracy":   round(100 * self.exec_ok / t, 1),
-            "parse_rate":      round(100 * self.parse_ok / t, 1),
-            "ra_valid_rate":   round(100 * self.ra_valid / t, 1),
+            "model":              self.name,
+            "total":              self.total,
+            "exact_match":        self.exact_match,
+            "exact_match_pct":    round(100 * self.exact_match / t, 1),
+            "exec_accuracy":      round(100 * self.exec_ok / t, 1),
+            "parse_rate":         round(100 * self.parse_ok / t, 1),
+            "ra_valid_rate":      round(100 * self.ra_valid / t, 1),
+            "schema_conformance": round(100 * self.schema_conformance / t, 1),
         }
 
 def print_metrics(m):
     s = m.summary()
     print(f"\n{'-'*50}")
-    print(f"  Model         : {s['model']}")
-    print(f"  Questions     : {s['total']}")
-    print(f"  Exact match   : {s['exact_match']} / {s['total']}  ({s['exact_match_pct']}%)")
-    print(f"  SQL executed  : {s['exec_accuracy']}%  (ran without error)")
-    print(f"  SQL generated : {s['parse_rate']}%  (RA parsed to valid SQL)")
-    print(f"  RA valid      : {s['ra_valid_rate']}%  (output had RA operators)")
+    print(f"  Model             : {s['model']}")
+    print(f"  Questions         : {s['total']}")
+    print(f"  Exact match       : {s['exact_match']} / {s['total']}  ({s['exact_match_pct']}%)")
+    print(f"  SQL executed      : {s['exec_accuracy']}%  (ran without error)")
+    print(f"  Schema conformance: {s['schema_conformance']}%  (valid tables/columns)")
+    print(f"  SQL generated     : {s['parse_rate']}%  (RA parsed to valid SQL)")
+    print(f"  RA valid          : {s['ra_valid_rate']}%  (output had RA operators)")
     print(f"{'-'*50}")
 
 # ─── Main evaluation loop ─────────────────────────────────────────────────────
-def evaluate(model_name, questions, schemas, n):
+def evaluate(model_name, questions, schemas, n, use_graph=False):
     metrics = Metrics(model_name)
     print(f"\nEvaluating {model_name} on {n} questions...")
     print("  [Progress: . = correct  x = wrong  ! = SQL error  ? = parse fail]\n  ", end="", flush=True)
@@ -239,12 +274,18 @@ def evaluate(model_name, questions, schemas, n):
         db_id    = entry["db_id"]
         gold_sql = entry["query"]
         schema   = schemas.get(db_id, "")
+        catalog  = parse_schema_catalog(schema)
 
         # Get model output
-        ra_output = call_model(question, db_id, schema)
+        if use_graph:
+            ra_output, generated_sql = call_langgraph_agent(question, db_id, schema)
+            if not generated_sql:
+                generated_sql = ra_to_sql(ra_output)
+        else:
+            ra_output = call_model(question, db_id, schema)
+            generated_sql = ra_to_sql(ra_output)
 
-        # Parse and execute
-        generated_sql = ra_to_sql(ra_output)
+        schema_ok = bool(generated_sql) and len(validate_sql_schema_conformance(generated_sql, catalog)) == 0
         result        = execute_sql(db_id, generated_sql)
         gold_result   = execute_sql(db_id, gold_sql)
 
@@ -262,7 +303,7 @@ def evaluate(model_name, questions, schemas, n):
             print(f"\n  [{i+1}/{n}]", end="", flush=True)
             print("\n  ", end="", flush=True)
 
-        metrics.record(ra_output, generated_sql, result, gold_result)
+        metrics.record(ra_output, generated_sql, result, gold_result, schema_ok=schema_ok)
 
     print()
     return metrics
@@ -270,19 +311,21 @@ def evaluate(model_name, questions, schemas, n):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--n",       type=int, default=200,   help="Number of questions to evaluate")
+    parser.add_argument("--data",    type=str, default=DEV_DATA_PATH, help="Path to Spider JSON dataset")
+    parser.add_argument("--graph",   action="store_true",     help="Evaluate via LangGraph /v1/agent/query endpoint")
     parser.add_argument("--compare", type=str, default=None,  help="Compare against: sqlcoder JSON results file, or use baseline")
     parser.add_argument("--out",     type=str, default=None,  help="Save results to JSON file")
     args = parser.parse_args()
 
     print("Loading data...")
-    with open(DEV_DATA_PATH, "r", encoding="utf-8") as f:
+    with open(args.data, "r", encoding="utf-8") as f:
         questions = json.load(f)
     schemas = load_schemas(TABLES_PATH)
 
     n = min(args.n, len(questions))
 
     # Evaluate your model
-    your_metrics = evaluate("Your model (RA-SQL)", questions, schemas, n)
+    your_metrics = evaluate("Your model (Llama-3.2-1B + LangGraph RA-SQL)" if args.graph else "Your model (RA-SQL)", questions, schemas, n, use_graph=args.graph)
     print_metrics(your_metrics)
 
     # Compare against a baseline if requested

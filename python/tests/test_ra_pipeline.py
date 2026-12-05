@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 
 PYTHON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -7,6 +8,7 @@ if PYTHON_DIR not in sys.path:
     sys.path.insert(0, PYTHON_DIR)
 
 import eval as eval_mod
+import graph_pipeline
 import prepare_data
 
 
@@ -60,3 +62,90 @@ def test_eval_ra_to_sql_roundtrip():
 
     agg_sql = eval_mod.ra_to_sql("γ dept_id, count(*) (employees)")
     assert agg_sql == "SELECT dept_id, count(*) FROM employees GROUP BY dept_id"
+
+
+def test_langgraph_simple_pipeline_and_sqlite_explain(tmp_path):
+    db_file = tmp_path / "office.sqlite"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, salary INTEGER)")
+    conn.execute("INSERT INTO employees VALUES (1, 'Alice', 90000)")
+    conn.commit()
+    conn.close()
+
+    schema = "Table employees: (id, name, salary)"
+    prompts_seen = []
+
+    def mock_llm(prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return "π name (employees)"
+
+    res = graph_pipeline.run_ra_pipeline(
+        question="Show employee names",
+        schema=schema,
+        llm_fn=mock_llm,
+        db_id="office",
+        db_path=str(db_file),
+    )
+    assert res["is_valid"] is True
+    assert res["complexity"] == "simple"
+    assert res["attempt"] == 1
+    assert res["sql_query"] == "SELECT name FROM employees"
+    assert len(prompts_seen) == 1
+
+
+def test_langgraph_complex_repair_loop_catches_syntax_and_schema_hallucination(tmp_path):
+    db_file = tmp_path / "company.sqlite"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER)")
+    conn.commit()
+    conn.close()
+
+    schema = (
+        "Table departments: (id, name)\n"
+        "Table employees: (id, name, dept_id, salary)"
+    )
+    responses = iter([
+        "π employees.name (σ salary > 70000 (employees",  # attempt 1: unbalanced paren syntax error
+        "π employees.ghost_col (employees ⨝_{employees.dept_id = departments.id} departments)",  # attempt 2: hallucinated column
+        "π employees.name, departments.name (employees ⨝_{employees.dept_id = departments.id} departments)",  # attempt 3: valid
+    ])
+    prompts_seen = []
+
+    def mock_llm(prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return next(responses)
+
+    res = graph_pipeline.run_ra_pipeline(
+        question="List each employee name and their department name",
+        schema=schema,
+        llm_fn=mock_llm,
+        db_id="company",
+        db_path=str(db_file),
+    )
+    assert res["complexity"] == "complex"
+    assert res["is_valid"] is True
+    assert res["attempt"] == 3
+    assert "ghost_col" in prompts_seen[2]
+    assert "departments.name" in res["sql_query"]
+    assert "JOIN departments ON employees.dept_id = departments.id" in res["sql_query"]
+
+
+def test_server_agent_query_endpoint_with_langgraph(monkeypatch):
+    from fastapi.testclient import TestClient
+    import server as srv_mod
+
+    monkeypatch.setattr(srv_mod, "generate_ra", lambda prompt, **kwargs: "π name (employees)")
+    client = TestClient(srv_mod.app)
+
+    resp = client.post("/v1/agent/query", json={
+        "question": "List employee names",
+        "db_id": "office",
+        "schema": "Table employees: (id, name, salary)",
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["valid"] is True
+    assert body["sql"] == "SELECT name FROM employees"
+    assert body["attempts"] == 1
+    assert any(step["step"] == "validate_schema_and_sqlite" for step in body["trace"])

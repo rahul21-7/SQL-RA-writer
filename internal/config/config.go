@@ -196,7 +196,7 @@ func ResolveDefaults(cfg *Config) {
 			cfg.LLMBaseURL = "http://localhost:8000/v1"
 		}
 		if cfg.LLMModel == "" {
-			cfg.LLMModel = "ra-sql-model"
+			cfg.LLMModel = "Llama-3.2-1B"
 		}
 	}
 }

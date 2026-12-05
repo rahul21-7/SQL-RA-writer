@@ -19,6 +19,11 @@ datasets==4.3.0
 # ─── Triton (Windows-specific CUDA kernel compiler) ──────────────────────────
 triton-windows==3.6.0.post25
 
+# ─── Agentic Orchestration (LangGraph + LangChain) ───────────────────────────
+langgraph>=1.0.0
+langchain>=1.0.0
+langchain-core>=1.0.0
+
 # ─── Serving & Testing ───────────────────────────────────────────────────────
 fastapi==0.115.6
 uvicorn==0.34.0

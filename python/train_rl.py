@@ -70,7 +70,7 @@ def main():
     dataset = load_rl_dataset("feedback_log.jsonl")
     if not dataset: return
     
-    base_model = os.environ.get("BASE_MODEL", "unsloth/Qwen2.5-Coder-1.5B-bnb-4bit")
+    base_model = os.environ.get("BASE_MODEL", "unsloth/Llama-3.2-1B-bnb-4bit")
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=base_model,
         max_seq_length=640,

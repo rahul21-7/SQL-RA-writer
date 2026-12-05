@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import torch
 
@@ -8,7 +9,12 @@ for i in range(1, 9):
     if not hasattr(torch, attr):
         setattr(torch, attr, torch.int8)
 
+PYTHON_DIR = os.path.dirname(os.path.abspath(__file__))
+if PYTHON_DIR not in sys.path:
+    sys.path.insert(0, PYTHON_DIR)
+
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from graph_pipeline import build_ra_graph
 
 try:
     from fastapi import FastAPI, HTTPException, Header
@@ -19,24 +25,40 @@ except ImportError:
     HAS_FASTAPI = False
 
 MERGED_MODEL_PATH = os.environ.get("MERGED_MODEL_PATH", "final_model_merged")
+BASE_MODEL_NAME = os.environ.get("BASE_MODEL", "unsloth/Llama-3.2-1B")
 LOCAL_API_KEY = os.environ.get("LOCAL_API_KEY", "")
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
 
-print(f"Loading model from '{MERGED_MODEL_PATH}' ...")
-tokenizer = AutoTokenizer.from_pretrained(MERGED_MODEL_PATH)
-model = AutoModelForCausalLM.from_pretrained(
-    MERGED_MODEL_PATH,
-    device_map="auto",
-    torch_dtype=torch.float16,
-)
-model.eval()
-print("Model loaded.")
-
+_model = None
+_tokenizer = None
+_load_lock = threading.Lock()
 _gen_lock = threading.Lock()
 
 
+def load_model(model_path: str | None = None):
+    """Load the fine-tuned Llama-3.2-1B (or configured) model lazily and thread-safely."""
+    global _model, _tokenizer
+    if _model is not None and _tokenizer is not None:
+        return _model, _tokenizer
+    with _load_lock:
+        if _model is None or _tokenizer is None:
+            target = model_path or MERGED_MODEL_PATH
+            print(f"Loading model from '{target}' ...")
+            _tokenizer = AutoTokenizer.from_pretrained(target)
+            _model = AutoModelForCausalLM.from_pretrained(
+                target,
+                device_map="auto",
+                torch_dtype=torch.float16,
+            )
+            _model.eval()
+            print("Model loaded.")
+    return _model, _tokenizer
+
+
 def generate_ra(prompt: str, max_tokens: int = 128, temperature: float = 0.1) -> str:
+    """Run local Transformers inference with thread locking."""
+    model, tokenizer = load_model()
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
     do_sample = temperature is not None and temperature > 0.15
     gen_kwargs = {
@@ -55,6 +77,37 @@ def generate_ra(prompt: str, max_tokens: int = 128, temperature: float = 0.1) ->
     return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
 
+def run_langgraph_query(payload: dict) -> dict:
+    """Execute the multi-step LangGraph + LangChain RA validation pipeline."""
+    question = payload.get("question", "")
+    if not question or not str(question).strip():
+        raise ValueError("question is required")
+
+    graph = build_ra_graph(lambda prompt: generate_ra(prompt, max_tokens=128, temperature=0.1))
+    initial_state = {
+        "question": question,
+        "db_id": payload.get("db_id", "sqlite"),
+        "schema": payload.get("schema", ""),
+        "db_path": payload.get("db_path", ""),
+        "mode": payload.get("mode", "standard"),
+    }
+    if payload.get("max_attempts"):
+        initial_state["max_attempts"] = int(payload["max_attempts"])
+
+    final_state = graph.invoke(initial_state)
+    return {
+        "ra": final_state.get("ra_expression", ""),
+        "sql": final_state.get("sql_query", ""),
+        "complexity": final_state.get("complexity", "simple"),
+        "valid": bool(final_state.get("is_valid", False)),
+        "attempts": int(final_state.get("attempt", 0)),
+        "relevant_tables": final_state.get("relevant_tables", []),
+        "validation_errors": final_state.get("validation_errors", []),
+        "trace": final_state.get("trace", []),
+        "model": BASE_MODEL_NAME if not os.path.exists(MERGED_MODEL_PATH) else MERGED_MODEL_PATH,
+    }
+
+
 def _format_messages(messages, fallback_prompt: str = "") -> str:
     if not messages:
         return fallback_prompt
@@ -63,7 +116,7 @@ def _format_messages(messages, fallback_prompt: str = "") -> str:
 
 
 if HAS_FASTAPI:
-    app = FastAPI(title="SQL Forge Local AI Inference Server", version="1.0.0")
+    app = FastAPI(title="SQL Forge LangGraph + Llama-3.2-1B Server", version="1.1.0")
 
     def _check_auth(authorization: str | None):
         if LOCAL_API_KEY:
@@ -73,7 +126,20 @@ if HAS_FASTAPI:
 
     @app.get("/healthz")
     def healthz():
-        return {"status": "ok", "model": MERGED_MODEL_PATH}
+        return {
+            "status": "ok",
+            "model": MERGED_MODEL_PATH,
+            "base_model": BASE_MODEL_NAME,
+            "pipeline": "langgraph+langchain",
+        }
+
+    @app.post("/v1/agent/query")
+    def agent_query(data: dict, authorization: str | None = Header(default=None)):
+        _check_auth(authorization)
+        try:
+            return run_langgraph_query(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/v1/completions")
     def completions(data: dict, authorization: str | None = Header(default=None)):
@@ -111,14 +177,28 @@ if HAS_FASTAPI:
         }
 
     if __name__ == "__main__":
-        print(f"RA AI Server (FastAPI/Uvicorn) online at http://{HOST}:{PORT}")
+        load_model()
+        print(f"RA AI Server (FastAPI + LangGraph) online at http://{HOST}:{PORT}")
         uvicorn.run(app, host=HOST, port=PORT, workers=1)
 else:
     app = Flask(__name__)
 
     @app.route("/healthz", methods=["GET"])
     def healthz():
-        return jsonify({"status": "ok", "model": MERGED_MODEL_PATH})
+        return jsonify({
+            "status": "ok",
+            "model": MERGED_MODEL_PATH,
+            "base_model": BASE_MODEL_NAME,
+            "pipeline": "langgraph+langchain",
+        })
+
+    @app.route("/v1/agent/query", methods=["POST"])
+    def agent_query():
+        data = request.json or {}
+        try:
+            return jsonify(run_langgraph_query(data))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.route("/v1/completions", methods=["POST"])
     def completions():
@@ -154,5 +234,6 @@ else:
         })
 
     if __name__ == "__main__":
-        print(f"RA AI Server (Flask fallback) online at http://{HOST}:{PORT}")
+        load_model()
+        print(f"RA AI Server (Flask fallback + LangGraph) online at http://{HOST}:{PORT}")
         app.run(host=HOST, port=PORT, threaded=False)

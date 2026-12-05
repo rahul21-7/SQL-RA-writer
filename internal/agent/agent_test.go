@@ -244,3 +244,48 @@ func TestLegacyLocalFallbackToCompletions(t *testing.T) {
 		t.Fatalf("unexpected legacy local SQL: %s", res.SQL)
 	}
 }
+
+func TestLocalLangGraphAgentDelegation(t *testing.T) {
+	store := openTestStore(t)
+	graphSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/query" {
+			t.Fatalf("expected /agent/query, got %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"ra":              "π name, salary (σ salary > 75000 (employees))",
+			"sql":             "SELECT name, salary FROM (SELECT * FROM employees WHERE salary > 75000) AS sub",
+			"complexity":      "complex",
+			"valid":           true,
+			"attempts":        2,
+			"relevant_tables": []string{"employees"},
+			"model":           "unsloth/Llama-3.2-1B",
+			"trace": []map[string]interface{}{
+				{"step": "analyze_and_route", "complexity": "complex"},
+				{"step": "validate_schema_and_sqlite", "ok": true},
+			},
+		})
+	}))
+	defer graphSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LLMProvider = "local"
+	cfg.LLMBaseURL = graphSrv.URL
+	cfg.AgentEnableTools = true
+
+	ag := NewAgent(cfg, nil, store, nil)
+	res, err := ag.GenerateQuery(context.Background(), GenerateRequest{
+		Question: "Show employees making over 75000",
+	})
+	if err != nil {
+		t.Fatalf("local LangGraph delegation failed: %v", err)
+	}
+	if res.Model != "unsloth/Llama-3.2-1B" {
+		t.Fatalf("expected Llama-3.2-1B model, got %s", res.Model)
+	}
+	if len(res.ToolTrace) != 2 {
+		t.Fatalf("expected 2 LangGraph trace entries, got %d", len(res.ToolTrace))
+	}
+	if res.SQL != "SELECT name, salary FROM (SELECT * FROM employees WHERE salary > 75000) AS sub" {
+		t.Fatalf("unexpected SQL: %s", res.SQL)
+	}
+}

@@ -27,7 +27,7 @@ if platform.system() == "Windows":
 #  - "unsloth/Llama-3.2-1B-bnb-4bit" (Default baseline, very lightweight)
 #  - "unsloth/Qwen2.5-Coder-1.5B-bnb-4bit" (Recommended for coding/SQL tasks)
 #  - "defog/sqlcoder-7b-2" (Dedicated SQL model, needs more VRAM)
-BASE_MODEL = "unsloth/Qwen2.5-Coder-1.5B-bnb-4bit"
+BASE_MODEL = os.environ.get("BASE_MODEL", "unsloth/Llama-3.2-1B-bnb-4bit")
 
 model, tokenizer = FastLanguageModel.from_pretrained(
     model_name = BASE_MODEL,
