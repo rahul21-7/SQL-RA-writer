@@ -58,7 +58,35 @@ This document details every architectural upgrade, bug fix, security guardrail, 
 
 ### 7. Python Serving, Data Prep & Tests (`python/`, `internal/**/*_test.go`)
 - Upgraded `python/server.py` to FastAPI + Uvicorn (with Flask fallback), `/healthz`, optional `LOCAL_API_KEY` auth, and thread-locked inference.
-- Updated `python/prepare_data.py` to preserve `JOIN ... ON`, `DISTINCT`, `ORDER BY`, `LIMIT`, and `HAVING`, and align schema formatting (`Table X: (col1, col2)`).
+- Updated `python/prepare_data.py` to preserve `JOIN ... ON`, `DISTINCT`, `ORDER BY`, `LIMIT`, and `HAVING` (fixing `sqlglot`'s `from_` lookup and resolving table aliases), and align schema formatting (`Table X: (col1, col2)`).
 - Unified `BASE_MODEL` env overrides across `merge_adapters.py` and `train_rl.py`.
 - Added Go unit & integration tests across `config`, `algebra`, `db`, `retrieval`, `agent`, `feedback`, and `server`, plus `pytest` tests in `python/tests/test_ra_pipeline.py`.
 - Added `Dockerfile`, `docker-compose.yml`, and `.github/workflows/ci.yml`.
+
+---
+
+## HTTP API Reference (v1.0)
+
+| Endpoint | Method | Auth (if `API_AUTH_TOKEN` set) | Purpose |
+| :--- | :--- | :--- | :--- |
+| `/healthz` | `GET` | Open | Liveness check + active LLM provider/model info |
+| `/readyz` | `GET` | Open | Database readiness ping (`200` ready / `503` degraded) |
+| `/api/schema` | `GET` | Bearer token | Full schema (`?q=<question>` returns top-K retrieved tables) |
+| `/api/query` | `POST` | Bearer token | Runs retrieval + agent tool loop + RA→SQL compilation |
+| `/api/execute` | `POST` | Bearer token | Executes read-only SQL (`SELECT`/`WITH`) with timeout & row cap |
+| `/api/seed` | `POST` | Bearer token | Seeds sample `departments` & `employees` tables & clears cache |
+| `/api/feedback` | `POST` | Bearer token | Appends ORPO rating (`0`/`1`/`2`) to `feedback_log.jsonl` |
+| `/api/stats` | `GET` | Bearer token | Returns aggregated feedback counts and accuracy percentage |
+| `/api/benchmarks` | `GET` | Bearer token | Serves `results_qwen.json` and `results_llama.json` if present |
+
+---
+
+## What Documentation to Maintain Going Forward
+
+Whenever you modify the project, keep these specific files in sync:
+
+1. **`README.md`** — Update Quick Start commands, supported providers, configuration table, and test instructions whenever setup steps or CLI flags change.
+2. **`.env.example` & `config.example.json`** — Whenever you add or rename a field in `internal/config/config.go`, mirror it in both example config files.
+3. **`docs/architecture_guide.md`** — Update the package breakdown and endpoint list whenever you add a new Go package, HTTP route, or Python training script.
+4. **`docs/v1_upgrade_changelog.md` (or a `CHANGELOG.md`)** — Record major feature changes, breaking config changes, and bug fixes per release/PR.
+5. **RA Grammar Sync (`internal/algebra/` + `python/prepare_data.py` + `python/eval.py`)** — Whenever you add or change an RA symbol (`π`, `σ`, `γ`, `⨝`, `δ`, `τ`, `λ`, `ρ`, `∪`, `∩`, `−`), update both the Go parser/translator and the Python `prepare_data.py` / `eval.py` scripts plus their unit tests (`internal/algebra/algebra_test.go` and `python/tests/test_ra_pipeline.py`).

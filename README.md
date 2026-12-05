@@ -80,7 +80,24 @@ pytest -v python/tests
 
 ---
 
+## Key Configuration Variables
+
+See [`.env.example`](.env.example) and [`config.example.json`](config.example.json) for all options:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LLM_PROVIDER` | `auto` | `openai`, `gemini`, `anthropic`, `local`, or `auto` |
+| `LLM_API_KEY` | `""` | API key (or set `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`) |
+| `LLM_BASE_URL` | provider default | Custom OpenAI-compatible URL (OpenRouter, Groq, Ollama, vLLM, etc.) |
+| `LLM_MODEL` | provider default | Model name (e.g., `gpt-4o-mini`, `gemini-2.5-flash`, `claude-sonnet-4-20250514`) |
+| `AGENT_ENABLE_TOOLS` | `true` | Enables multi-step schema/value lookup & `EXPLAIN` verification |
+| `DB_DRIVER` / `DB_DSN` | `sqlite` / `forge.db` | Database driver (`sqlite`, `postgres`, `mysql`) and connection string |
+| `DB_ALLOW_WRITE` | `false` | Keeps `/api/execute` strictly read-only (`SELECT`/`WITH` only) |
+| `API_AUTH_TOKEN` | `""` | Optional Bearer token required on `/api/*` endpoints |
+
+---
+
 ## Documentation
-- [Architecture Guide](docs/architecture_guide.md)
-- [v1.0 Upgrade & API Changelog](docs/v1_upgrade_changelog.md)
-- [Model Evaluation Guide](docs/evaluation_guide.md)
+- [Architecture Guide](docs/architecture_guide.md) — System architecture, packages, and ML concepts
+- [v1.0 Upgrade & Maintenance Guide](docs/v1_upgrade_changelog.md) — Full list of v1.0 changes, API reference, and what docs to keep updated
+- [Model Evaluation Guide](docs/evaluation_guide.md) — Spider dataset benchmarking instructions
