@@ -1,7 +1,19 @@
 import argparse
 import json
+import re
 import sqlglot
 from sqlglot import exp
+
+
+def _resolve_aliases(text: str, alias_map: dict) -> str:
+    if not alias_map or not text:
+        return text
+    # Replace alias.col outside single-quoted literals.
+    parts = re.split(r"('(?:[^']|'')*')", text)
+    for i in range(0, len(parts), 2):
+        for alias, table in alias_map.items():
+            parts[i] = re.sub(rf"\b{re.escape(alias)}\.", f"{table}.", parts[i])
+    return "".join(parts)
 
 
 def translate_to_ra(sql_query: str) -> str:
@@ -9,8 +21,14 @@ def translate_to_ra(sql_query: str) -> str:
     try:
         node = sqlglot.parse_one(sql_query, read="sqlite")
 
+        # Collect table aliases (e.g. "employees e" -> {"e": "employees"})
+        alias_map = {}
+        for tbl in node.find_all(exp.Table):
+            if tbl.alias and tbl.name:
+                alias_map[tbl.alias] = tbl.name
+
         # 1. TABLE SOURCE & EXPLICIT JOINS
-        from_node = node.args.get("from")
+        from_node = node.args.get("from_") or node.args.get("from")
         table_expr = from_node.this.name if (from_node and isinstance(from_node.this, exp.Table)) else None
         if not table_expr:
             tables = [t.name for t in node.find_all(exp.Table)]
@@ -22,13 +40,18 @@ def translate_to_ra(sql_query: str) -> str:
                 right_tbl = join_node.this.name if isinstance(join_node.this, exp.Table) else join_node.this.sql()
                 on_expr = join_node.args.get("on")
                 if on_expr:
-                    table_str = f"({table_str} ⨝_{{{on_expr.sql()}}} {right_tbl})"
+                    on_sql = _resolve_aliases(on_expr.sql(), alias_map)
+                    table_str = f"({table_str} ⨝_{{{on_sql}}} {right_tbl})"
                 else:
                     table_str = f"({table_str} ⨝ {right_tbl})"
 
         # 2. SELECTION (σ)
         where_node = node.find(exp.Where)
-        cur = f"σ {where_node.this.sql()} ({table_str})" if where_node else table_str
+        if where_node:
+            where_sql = _resolve_aliases(where_node.this.sql(), alias_map)
+            cur = f"σ {where_sql} ({table_str})"
+        else:
+            cur = table_str
 
         # 3. PROJECTION / AGGREGATE (π / γ)
         select_node = node if isinstance(node, exp.Select) else node.find(exp.Select)
@@ -36,7 +59,7 @@ def translate_to_ra(sql_query: str) -> str:
         is_agg = False
         if select_node:
             for expr in select_node.expressions:
-                proj_sql = expr.sql().lower()
+                proj_sql = _resolve_aliases(expr.sql(), alias_map).lower()
                 projections.append(proj_sql)
                 if any(fn in proj_sql for fn in ["count(", "sum(", "avg(", "max(", "min("]):
                     is_agg = True
@@ -50,7 +73,8 @@ def translate_to_ra(sql_query: str) -> str:
 
         if is_agg:
             if having_node:
-                cur = f"γ {proj_str} HAVING {having_node.this.sql()} ({cur})"
+                having_sql = _resolve_aliases(having_node.this.sql(), alias_map)
+                cur = f"γ {proj_str} HAVING {having_sql} ({cur})"
             else:
                 cur = f"γ {proj_str} ({cur})"
         else:
@@ -63,7 +87,7 @@ def translate_to_ra(sql_query: str) -> str:
         # 5. ORDER BY (τ)
         order_node = node.args.get("order")
         if order_node:
-            order_cols = ", ".join(o.sql() for o in order_node.expressions)
+            order_cols = ", ".join(_resolve_aliases(o.sql(), alias_map) for o in order_node.expressions)
             cur = f"τ {order_cols} ({cur})"
 
         # 6. LIMIT (λ)

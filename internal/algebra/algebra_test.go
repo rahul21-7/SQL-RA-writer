@@ -40,7 +40,7 @@ func TestParseAndTranslateOperators(t *testing.T) {
 		{
 			name:    "nested subqueries get unique aliases",
 			ra:      `π name (σ salary > 50000 (π name, salary (employees)))`,
-			wantSQL: `SELECT name FROM (SELECT * FROM (SELECT name, salary FROM employees) AS sub2 WHERE salary > 50000) AS sub`,
+			wantSQL: `SELECT name FROM (SELECT * FROM (SELECT name, salary FROM employees) AS sub WHERE salary > 50000) AS sub2`,
 		},
 		{
 			name:    "multi-way natural join",

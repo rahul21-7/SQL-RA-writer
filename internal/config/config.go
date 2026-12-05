@@ -84,6 +84,7 @@ func DefaultConfig() *Config {
 // environment variable overrides, resolving provider defaults afterwards.
 func Load(path string) (*Config, error) {
 	cfg := DefaultConfig()
+	cfg.Dialect = "" // Allow JSON driver or DB_DRIVER to populate Dialect via ResolveDefaults unless explicitly set.
 
 	if path != "" {
 		data, err := os.ReadFile(path)
@@ -203,6 +204,9 @@ func ResolveDefaults(cfg *Config) {
 func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("DB_DRIVER"); v != "" {
 		cfg.Driver = v
+		if os.Getenv("DB_DIALECT") == "" {
+			cfg.Dialect = v
+		}
 	}
 	if v := os.Getenv("DB_DSN"); v != "" {
 		cfg.DSN = v

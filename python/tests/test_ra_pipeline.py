@@ -28,6 +28,7 @@ def test_translate_to_ra_preserves_join_on_and_having():
     )
     ra = prepare_data.translate_to_ra(sql)
     assert "⨝_{" in ra
+    assert "employees.dept_id = departments.id" in ra
     assert "HAVING" in ra
     assert "γ" in ra
 
