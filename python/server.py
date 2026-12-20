@@ -59,11 +59,46 @@ def load_model(model_path: str | None = None):
     return _model, _tokenizer
 
 
-def generate_ra(prompt: str, max_tokens: int = 128, temperature: float = 0.1) -> str:
-    """Run local Transformers inference with thread locking."""
+def _truncate_at_stop(text: str, stop_seqs: list[str]) -> str:
+    """Trim generated output at the earliest stop marker after non-empty content."""
+    text = text.lstrip(" \t\r\n")
+    if not stop_seqs or not text:
+        return text.strip()
+    cut_idx = len(text)
+    for seq in stop_seqs:
+        if not seq:
+            continue
+        idx = text.find(seq)
+        if idx != -1 and idx < cut_idx:
+            cut_idx = idx
+    return text[:cut_idx].strip()
+
+
+def generate_ra(
+    prompt: str,
+    max_tokens: int = 128,
+    temperature: float = 0.1,
+    stop: list[str] | str | None = None,
+) -> str:
+    """Run local Transformers inference with thread locking and optional stop sequences."""
     import torch
+    from transformers import StoppingCriteria, StoppingCriteriaList
+
     model, tokenizer = load_model()
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    prompt_len = inputs["input_ids"].shape[1]
+
+    stop_seqs = [stop] if isinstance(stop, str) else list(stop or [])
+
+    class _StopOnStrings(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs) -> bool:
+            if not stop_seqs:
+                return False
+            gen_text = tokenizer.decode(input_ids[0][prompt_len:], skip_special_tokens=True).lstrip(" \t\r\n")
+            if not gen_text:
+                return False
+            return any(seq and seq in gen_text for seq in stop_seqs)
+
     do_sample = temperature is not None and temperature > 0.15
     gen_kwargs = {
         "max_new_tokens": max(1, min(int(max_tokens or 128), 512)),
@@ -71,14 +106,17 @@ def generate_ra(prompt: str, max_tokens: int = 128, temperature: float = 0.1) ->
         "repetition_penalty": 1.2,
         "pad_token_id": tokenizer.eos_token_id,
     }
+    if stop_seqs:
+        gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_StopOnStrings()])
     if do_sample:
         gen_kwargs["temperature"] = float(temperature)
 
     with _gen_lock:
         with torch.no_grad():
             outputs = model.generate(**inputs, **gen_kwargs)
-    new_tokens = outputs[0][inputs["input_ids"].shape[1]:]
-    return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+    new_tokens = outputs[0][prompt_len:]
+    decoded = tokenizer.decode(new_tokens, skip_special_tokens=True)
+    return _truncate_at_stop(decoded, stop_seqs)
 
 
 def run_langgraph_query(payload: dict) -> dict:
@@ -87,7 +125,9 @@ def run_langgraph_query(payload: dict) -> dict:
     if not question or not str(question).strip():
         raise ValueError("question is required")
 
-    graph = build_ra_graph(lambda prompt: generate_ra(prompt, max_tokens=128, temperature=0.1))
+    graph = build_ra_graph(
+        lambda prompt: generate_ra(prompt, max_tokens=128, temperature=0.1, stop=["\n", "###"])
+    )
     initial_state = {
         "question": question,
         "db_id": payload.get("db_id", "sqlite"),
@@ -153,6 +193,7 @@ if HAS_FASTAPI:
             prompt,
             max_tokens=data.get("max_tokens", 128),
             temperature=data.get("temperature", 0.1),
+            stop=data.get("stop"),
         )
         return {
             "id": "cmpl-local",
@@ -169,6 +210,7 @@ if HAS_FASTAPI:
             prompt,
             max_tokens=data.get("max_tokens", 128),
             temperature=data.get("temperature", 0.1),
+            stop=data.get("stop"),
         )
         return {
             "id": "chatcmpl-local",
@@ -227,6 +269,7 @@ else:
             prompt,
             max_tokens=data.get("max_tokens", 128),
             temperature=data.get("temperature", 0.1),
+            stop=data.get("stop"),
         )
         return jsonify({
             "id": "chatcmpl-local",

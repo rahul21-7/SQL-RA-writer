@@ -108,6 +108,8 @@ print(f"Dataset: kept {after}/{before} examples (dropped {before - after} over {
 #   Windows multiprocessing with PyTorch dataloaders is unstable
 #   and can leak memory. 0 = use the main process only.
 # =========================================================
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "600"))
+
 trainer = SFTTrainer(
     model = model,
     tokenizer = tokenizer,
@@ -118,7 +120,7 @@ trainer = SFTTrainer(
         per_device_train_batch_size = 1,       # FIX 4: was 4
         gradient_accumulation_steps = 16,      # FIX 4: was 4 — keeps effective batch = 16
         warmup_steps = 10,
-        max_steps = 300,
+        max_steps = MAX_STEPS,
         learning_rate = 2e-4,
         fp16 = not torch.cuda.is_bf16_supported(),
         bf16 = torch.cuda.is_bf16_supported(),

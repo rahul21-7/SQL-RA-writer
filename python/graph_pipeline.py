@@ -22,12 +22,11 @@ from langchain_core.runnables import Runnable, RunnableLambda
 from langgraph.graph import END, START, StateGraph
 
 
-# ─── LangChain Prompt Templates ──────────────────────────────────────────────
+# ─── LangChain Prompt Templates (aligned with SFT training template) ──────────
 
 SIMPLE_RA_PROMPT = PromptTemplate.from_template(
     """### Instruction:
-Convert the natural language question to Relational Algebra.
-IMPORTANT: ONLY use tables and columns listed in the Schema. Do not hallucinate.
+Convert the SQL query to Relational Algebra.
 
 ### Input:
 Question: {question}
@@ -40,8 +39,7 @@ RA: """
 
 COMPLEX_RA_PROMPT = PromptTemplate.from_template(
     """### Instruction:
-Convert the complex natural language question to formal Relational Algebra using ONLY tables and columns from the Schema.
-Use explicit join predicates (left ⨝_{{left.col = right.col}} right), grouping (γ group_col, agg(col)), HAVING, sorting (τ), and limits (λ) where needed.
+Convert the SQL query to Relational Algebra.
 
 ### Input:
 Question: {question}
@@ -55,7 +53,7 @@ RA: """
 
 REPAIR_RA_PROMPT = PromptTemplate.from_template(
     """### Instruction:
-Your previous Relational Algebra expression failed validation. Fix the expression using ONLY tables and columns from the Schema.
+Convert the SQL query to Relational Algebra.
 
 ### Input:
 Question: {question}
@@ -349,10 +347,10 @@ def _parse_expr(expr: str) -> tuple:
     if any(op in expr for op in UNARY_OPS + SET_OPS):
         raise RAParseError(f"Malformed RA expression near '{expr}'")
 
-    tbl = re.sub(r"[^a-zA-Z0-9_]", "", expr.strip())
-    if not tbl:
+    candidate = expr.strip()
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", candidate):
         raise RAParseError(f"Invalid relation name '{expr}'")
-    return ("table", tbl)
+    return ("table", candidate)
 
 
 def _to_source(node: tuple, alias_counter: list[int]) -> str:
@@ -556,6 +554,8 @@ class RAGraphState(TypedDict, total=False):
     schema_catalog: dict[str, list[str]]
     ra_expression: str
     sql_query: str
+    best_ra_expression: str
+    best_sql_query: str
     validation_errors: list[str]
     is_valid: bool
     attempt: int
@@ -630,6 +630,8 @@ def build_ra_graph(
             "schema_catalog": catalog,
             "attempt": 0,
             "max_attempts": max_attempts,
+            "best_ra_expression": "",
+            "best_sql_query": "",
             "validation_errors": [],
             "is_valid": False,
             "trace": trace,
@@ -691,6 +693,8 @@ def build_ra_graph(
             })
             return {
                 "sql_query": sql,
+                "best_ra_expression": ra_expr,
+                "best_sql_query": sql,
                 "validation_errors": [],
                 "is_valid": True,
                 "trace": trace,
@@ -702,12 +706,18 @@ def build_ra_graph(
                 "ok": False,
                 "error": err,
             })
-            return {
+            # Preserve the last syntactically valid candidate if repair retries exhaust.
+            out: RAGraphState = {
                 "sql_query": "",
                 "validation_errors": [err],
                 "is_valid": False,
                 "trace": trace,
             }
+            exhausted = int(state.get("attempt", 0)) >= int(state.get("max_attempts", 2))
+            if exhausted and state.get("best_ra_expression"):
+                out["ra_expression"] = state["best_ra_expression"]
+                out["sql_query"] = state.get("best_sql_query", "")
+            return out
 
     def validate_schema_node(state: RAGraphState) -> RAGraphState:
         sql_query = state.get("sql_query", "")

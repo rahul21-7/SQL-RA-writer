@@ -49,7 +49,7 @@ Schema: {schema}
 RA: """
 
 # ─── Schema loader ───────────────────────────────────────────────────────────
-def load_schemas(tables_path):
+def load_schemas(tables_path, format_style="legacy"):
     with open(tables_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     schemas = {}
@@ -60,8 +60,12 @@ def load_schemas(tables_path):
         parts = []
         for i, table in enumerate(tables):
             cols = [c[1] for c in columns if c[0] == i]
-            parts.append(f"Table {table}: ({', '.join(cols)})")
-        schemas[db_id] = "\n".join(parts)
+            if format_style == "legacy":
+                parts.append(f"{table} {{ {', '.join(cols)} }}")
+            else:
+                parts.append(f"Table {table}: ({', '.join(cols)})")
+        sep = " | " if format_style == "legacy" else "\n"
+        schemas[db_id] = sep.join(parts)
     return schemas
 
 # ─── RA → SQL (Python port, same as train_rl.py) ─────────────────────────────
@@ -156,17 +160,13 @@ def _to_sql(node):
     return ""
 
 def ra_to_sql(ra_string):
-    ra_string = re.sub(r'^RA:\s*', '', ra_string.strip()).strip()
+    ra_string = re.sub(r'^RA:\s*', '', (ra_string or '').strip()).strip()
     if not ra_string:
         return None
     try:
         return compile_ra_to_sql(ra_string)
     except RAParseError:
-        try:
-            sql = _to_sql(_parse(ra_string))
-            return sql if sql.strip().upper().startswith("SELECT") else None
-        except Exception:
-            return None
+        return None
 
 # ─── Execution ────────────────────────────────────────────────────────────────
 def execute_sql(db_id, sql):
@@ -312,6 +312,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--n",       type=int, default=200,   help="Number of questions to evaluate")
     parser.add_argument("--data",    type=str, default=DEV_DATA_PATH, help="Path to Spider JSON dataset")
+    parser.add_argument("--schema-style", choices=["legacy", "standard"], default="legacy", help="Schema formatting style matching SFT data")
     parser.add_argument("--graph",   action="store_true",     help="Evaluate via LangGraph /v1/agent/query endpoint")
     parser.add_argument("--compare", type=str, default=None,  help="Compare against: sqlcoder JSON results file, or use baseline")
     parser.add_argument("--out",     type=str, default=None,  help="Save results to JSON file")
@@ -320,7 +321,7 @@ def main():
     print("Loading data...")
     with open(args.data, "r", encoding="utf-8") as f:
         questions = json.load(f)
-    schemas = load_schemas(TABLES_PATH)
+    schemas = load_schemas(TABLES_PATH, format_style=args.schema_style)
 
     n = min(args.n, len(questions))
 

@@ -149,3 +149,56 @@ def test_server_agent_query_endpoint_with_langgraph(monkeypatch):
     assert body["sql"] == "SELECT name FROM employees"
     assert body["attempts"] == 1
     assert any(step["step"] == "validate_schema_and_sqlite" for step in body["trace"])
+
+
+def test_eval_strict_ra_to_sql_rejects_malformed_and_supports_legacy_schema(tmp_path):
+    assert eval_mod.ra_to_sql("π name (employees") is None
+    assert eval_mod.ra_to_sql("not a valid RA expression!") is None
+
+    tables_file = tmp_path / "tables.json"
+    tables_file.write_text(
+        json.dumps([
+            {
+                "db_id": "office",
+                "table_names_original": ["employees"],
+                "column_names_original": [[-1, "*"], [0, "id"], [0, "name"]],
+            }
+        ]),
+        encoding="utf-8",
+    )
+    leg = eval_mod.load_schemas(str(tables_file), format_style="legacy")
+    assert leg["office"] == "employees { id, name }"
+    std = eval_mod.load_schemas(str(tables_file), format_style="standard")
+    assert std["office"] == "Table employees: (id, name)"
+
+
+def test_langgraph_preserves_valid_syntax_fallback_and_sft_instruction():
+    schema = "employees { id, name }"
+    responses = iter([
+        "π ghost_col (employees)",  # attempt 1: valid RA syntax, invalid column
+        "π (broken syntax",         # attempt 2: broken syntax on final attempt
+    ])
+    prompts_seen = []
+
+    def mock_llm(prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return next(responses)
+
+    res = graph_pipeline.run_ra_pipeline(
+        question="Show employee names",
+        schema=schema,
+        llm_fn=mock_llm,
+        db_id="office",
+        max_attempts=2,
+    )
+    assert all("Convert the SQL query to Relational Algebra." in p for p in prompts_seen)
+    assert res["is_valid"] is False
+    assert res["ra_expression"] == "π ghost_col (employees)"
+    assert res["sql_query"] == "SELECT ghost_col FROM employees"
+
+
+def test_server_truncate_at_stop():
+    import server as srv_mod
+
+    raw = "\n  π name (employees)\n### Input:\nQuestion: extra"
+    assert srv_mod._truncate_at_stop(raw, ["\n", "###"]) == "π name (employees)"
