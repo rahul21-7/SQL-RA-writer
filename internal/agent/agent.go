@@ -76,7 +76,13 @@ func (a *Agent) GenerateQuery(ctx context.Context, req GenerateRequest) (*Genera
 
 	var fullSchema *db.DatabaseSchema
 	var err error
-	if a.store != nil {
+	activeStore := a.store
+	hasCustomSchema := strings.TrimSpace(req.Schema) != ""
+	if hasCustomSchema {
+		// Explicit schema override (e.g., Spider/eval) should not bind tool EXPLAIN to a different DB store.
+		activeStore = nil
+		fullSchema = parseSchemaPrompt(req.Schema, req.DBID)
+	} else if a.store != nil {
 		fullSchema, err = a.store.GetSchema(ctx)
 		if err != nil {
 			fullSchema = nil
@@ -101,21 +107,21 @@ func (a *Agent) GenerateQuery(ctx context.Context, req GenerateRequest) (*Genera
 
 	// Local LangGraph + LangChain multi-step validation path (with legacy fallback).
 	if a.provider.Name() == "local" && a.cfg.AgentEnableTools {
-		if res, ok, err := a.runLocalLangGraph(ctx, req, schemaPrompt, retrievedNames); ok {
+		if res, ok, err := a.runLocalLangGraph(ctx, req, activeStore, schemaPrompt, retrievedNames); ok {
 			return res, err
 		}
 	}
 
 	// Legacy single-shot path for fine-tuned local completion models without tool calling.
 	if a.provider.Name() == "local" && !a.cfg.AgentEnableTools {
-		ra, err := a.runLegacySingleShot(ctx, req, schemaPrompt)
+		ra, err := a.runLegacySingleShot(ctx, req, activeStore, schemaPrompt)
 		if err != nil {
 			return nil, err
 		}
 		parsed := algebra.ParseRA(ra)
 		sqlStr := parsed.ToSQL()
-		if a.store != nil {
-			sqlStr = db.NormalizeSQL(sqlStr, a.store.Dialect())
+		if activeStore != nil {
+			sqlStr = db.NormalizeSQL(sqlStr, activeStore.Dialect())
 		}
 		return &GenerateResult{
 			RA:              parsed.String(),
@@ -126,12 +132,52 @@ func (a *Agent) GenerateQuery(ctx context.Context, req GenerateRequest) (*Genera
 		}, nil
 	}
 
-	return a.runToolLoop(ctx, req, fullSchema, schemaPrompt, retrievedNames)
+	return a.runToolLoop(ctx, req, activeStore, fullSchema, schemaPrompt, retrievedNames)
+}
+
+func parseSchemaPrompt(schemaText, dialect string) *db.DatabaseSchema {
+	parsed := &db.DatabaseSchema{Dialect: dialect}
+	for _, rawLine := range strings.Split(schemaText, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "Table ") {
+			continue
+		}
+		colonIdx := strings.Index(line, ":")
+		if colonIdx <= len("Table ") {
+			continue
+		}
+		tblName := strings.TrimSpace(line[len("Table "):colonIdx])
+		colsPart := strings.TrimSpace(line[colonIdx+1:])
+		if idx := strings.Index(colsPart, "("); idx >= 0 {
+			colsPart = colsPart[idx+1:]
+		}
+		if idx := strings.LastIndex(colsPart, ")"); idx >= 0 {
+			colsPart = colsPart[:idx]
+		}
+		var cols []db.ColumnInfo
+		for _, colRaw := range strings.Split(colsPart, ",") {
+			colName := strings.TrimSpace(colRaw)
+			if colName == "" {
+				continue
+			}
+			// Strip optional type/tag suffixes in rich formatting like "id INTEGER [PK]".
+			fields := strings.Fields(colName)
+			if len(fields) > 0 {
+				cols = append(cols, db.ColumnInfo{Name: fields[0]})
+			}
+		}
+		parsed.Tables = append(parsed.Tables, db.TableInfo{
+			Name:    tblName,
+			Columns: cols,
+		})
+	}
+	return parsed
 }
 
 func (a *Agent) runLocalLangGraph(
 	ctx context.Context,
 	req GenerateRequest,
+	activeStore *db.Store,
 	schemaPrompt string,
 	retrievedNames []string,
 ) (*GenerateResult, bool, error) {
@@ -142,9 +188,9 @@ func (a *Agent) runLocalLangGraph(
 
 	dbID := req.DBID
 	dbPath := ""
-	if a.store != nil {
+	if activeStore != nil {
 		if dbID == "" {
-			dbID = a.store.Dialect()
+			dbID = activeStore.Dialect()
 		}
 		if a.cfg.Dialect == "sqlite" && a.cfg.DSN != "" && a.cfg.DSN != ":memory:" {
 			dbPath = a.cfg.DSN
@@ -217,8 +263,8 @@ func (a *Agent) runLocalLangGraph(
 	warnings = append(warnings, graphResp.ValidationErrors...)
 
 	sqlStr := expr.ToSQL()
-	if a.store != nil {
-		sqlStr = db.NormalizeSQL(sqlStr, a.store.Dialect())
+	if activeStore != nil {
+		sqlStr = db.NormalizeSQL(sqlStr, activeStore.Dialect())
 	}
 
 	var toolTrace []ToolTraceEntry
@@ -259,14 +305,14 @@ func (a *Agent) runLocalLangGraph(
 	}, true, nil
 }
 
-func (a *Agent) runLegacySingleShot(ctx context.Context, req GenerateRequest, schemaInfo string) (string, error) {
+func (a *Agent) runLegacySingleShot(ctx context.Context, req GenerateRequest, activeStore *db.Store, schemaInfo string) (string, error) {
 	instruction := "Convert the natural language question to Relational Algebra."
 	if req.Mode == "frozen" {
 		instruction = "[CORE_STABILIZED] Convert the question to high-precision Relational Algebra logic."
 	}
 	dbID := req.DBID
-	if dbID == "" && a.store != nil {
-		dbID = a.store.Dialect()
+	if dbID == "" && activeStore != nil {
+		dbID = activeStore.Dialect()
 	}
 	prompt := fmt.Sprintf(`### Instruction:
 %s
@@ -295,13 +341,14 @@ RA: `, instruction, req.Question, dbID, schemaInfo)
 func (a *Agent) runToolLoop(
 	ctx context.Context,
 	req GenerateRequest,
+	activeStore *db.Store,
 	fullSchema *db.DatabaseSchema,
 	schemaPrompt string,
 	retrievedNames []string,
 ) (*GenerateResult, error) {
 	dialect := req.DBID
-	if a.store != nil {
-		dialect = a.store.Dialect()
+	if activeStore != nil {
+		dialect = activeStore.Dialect()
 	}
 	if dialect == "" {
 		dialect = "sql"
@@ -325,7 +372,7 @@ func (a *Agent) runToolLoop(
 	}
 
 	executor := &toolExecutor{
-		store:  a.store,
+		store:  activeStore,
 		schema: fullSchema,
 	}
 
@@ -413,8 +460,8 @@ func (a *Agent) runToolLoop(
 	sqlStr := expr.ToSQL()
 	if lastValidatedSQL != "" && expr.String() == lastValidatedRA {
 		sqlStr = lastValidatedSQL
-	} else if a.store != nil {
-		sqlStr = db.NormalizeSQL(sqlStr, a.store.Dialect())
+	} else if activeStore != nil {
+		sqlStr = db.NormalizeSQL(sqlStr, activeStore.Dialect())
 	}
 
 	return &GenerateResult{

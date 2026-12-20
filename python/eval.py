@@ -15,6 +15,7 @@ import os
 import re
 import json
 import math
+import time
 import sqlite3
 import requests
 import argparse
@@ -35,6 +36,7 @@ from graph_pipeline import (
 # ─── Config ──────────────────────────────────────────────────────────────────
 SERVER_URL     = "http://localhost:8000/v1/completions"
 AGENT_URL      = "http://localhost:8000/v1/agent/query"
+ONLINE_URL     = os.environ.get("ONLINE_AGENT_URL", "http://localhost:8080/api/query")
 DEV_DATA_PATH  = "data/dev.json" if os.path.exists("data/dev.json") else "data/train_spider.json"
 TABLES_PATH    = "data/tables.json"
 DB_BASE_PATH   = "data/database"
@@ -288,6 +290,23 @@ def call_langgraph_agent(question, db_id, schema):
     except Exception:
         return call_model(question, db_id, schema), None
 
+def call_online_agent(question, db_id, schema, url=ONLINE_URL, auth_token=None):
+    headers = {"Content-Type": "application/json"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+    try:
+        resp = requests.post(url, json={
+            "question": question,
+            "db_id": db_id,
+            "schema": schema,
+        }, headers=headers, timeout=60)
+        data = resp.json()
+        if resp.status_code >= 400:
+            return f"ERROR: {data.get('error', resp.status_code)}", None
+        return data.get("ra", ""), data.get("sql")
+    except Exception as e:
+        return f"ERROR: {e}", None
+
 # ─── Metrics ─────────────────────────────────────────────────────────────────
 class Metrics:
     def __init__(self, name):
@@ -341,9 +360,26 @@ def print_metrics(m):
     print(f"{'-'*50}")
 
 # ─── Main evaluation loop ─────────────────────────────────────────────────────
-def evaluate(model_name, questions, schemas, n, use_graph=False, db_meta=None, prune_schema=False, top_k=4, schema_style="legacy"):
+def evaluate(
+    model_name,
+    questions,
+    schemas,
+    n,
+    use_graph=False,
+    use_online=False,
+    online_url=ONLINE_URL,
+    auth_token=None,
+    delay=0.0,
+    db_meta=None,
+    prune_schema=False,
+    top_k=4,
+    schema_style="legacy",
+):
     metrics = Metrics(model_name)
+    has_dbs = os.path.isdir(DB_BASE_PATH)
     print(f"\nEvaluating {model_name} on {n} questions...")
+    if not has_dbs:
+        print(f"  [Note] '{DB_BASE_PATH}' not found — reporting Schema Conformance, Parse %, and RA Valid % (run python/download_db.py for SQLite Exact Match).")
     print("  [Progress: . = correct  x = wrong  ! = SQL error  ? = parse fail]\n  ", end="", flush=True)
 
     for i, entry in enumerate(questions[:n]):
@@ -359,7 +395,13 @@ def evaluate(model_name, questions, schemas, n, use_graph=False, db_meta=None, p
         catalog = parse_schema_catalog(full_schema)
 
         # Get model output
-        if use_graph:
+        if use_online:
+            ra_output, generated_sql = call_online_agent(
+                question, db_id, schema, url=online_url, auth_token=auth_token
+            )
+            if not generated_sql and ra_output and not str(ra_output).startswith("ERROR:"):
+                generated_sql = ra_to_sql(ra_output)
+        elif use_graph:
             ra_output, generated_sql = call_langgraph_agent(question, db_id, schema)
             if not generated_sql:
                 generated_sql = ra_to_sql(ra_output)
@@ -386,6 +428,8 @@ def evaluate(model_name, questions, schemas, n, use_graph=False, db_meta=None, p
             print("\n  ", end="", flush=True)
 
         metrics.record(ra_output, generated_sql, result, gold_result, schema_ok=schema_ok)
+        if delay > 0 and i + 1 < n:
+            time.sleep(delay)
 
     print()
     return metrics
@@ -394,33 +438,47 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--n",       type=int, default=200,   help="Number of questions to evaluate")
     parser.add_argument("--data",    type=str, default=DEV_DATA_PATH, help="Path to Spider JSON dataset")
-    parser.add_argument("--schema-style", choices=["legacy", "standard"], default="legacy", help="Schema formatting style matching SFT data")
+    parser.add_argument("--schema-style", choices=["legacy", "standard"], default=None, help="Schema formatting style (default: standard for --online, legacy otherwise)")
     parser.add_argument("--prune-schema", action="store_true", help="Prune tables per question via BM25 + 1-hop FK (mirrors Go retriever)")
     parser.add_argument("--top-k",   type=int, default=4,     help="Top-K BM25 tables before 1-hop FK expansion when --prune-schema is set")
     parser.add_argument("--graph",   action="store_true",     help="Evaluate via LangGraph /v1/agent/query endpoint")
+    parser.add_argument("--online",  action="store_true",     help="Evaluate via Go online server (/api/query, e.g. Gemini/OpenAI/Anthropic)")
+    parser.add_argument("--online-url", type=str, default=ONLINE_URL, help="Go online /api/query endpoint URL")
+    parser.add_argument("--delay",   type=float, default=0.0, help="Optional delay in seconds between queries (rate-limit pacing)")
     parser.add_argument("--compare", type=str, default=None,  help="Compare against: sqlcoder JSON results file, or use baseline")
     parser.add_argument("--out",     type=str, default=None,  help="Save results to JSON file")
     args = parser.parse_args()
+
+    schema_style = args.schema_style or ("standard" if args.online else "legacy")
 
     print("Loading data...")
     with open(args.data, "r", encoding="utf-8") as f:
         questions = json.load(f)
     db_meta = load_db_metadata(TABLES_PATH)
-    schemas = load_schemas(TABLES_PATH, format_style=args.schema_style)
+    schemas = load_schemas(TABLES_PATH, format_style=schema_style)
 
     n = min(args.n, len(questions))
 
+    model_label = (
+        "Your model (Online Go Agent)" if args.online
+        else ("Your model (Llama-3.2-1B + LangGraph RA-SQL)" if args.graph else "Your model (RA-SQL)")
+    )
+
     # Evaluate your model
     your_metrics = evaluate(
-        "Your model (Llama-3.2-1B + LangGraph RA-SQL)" if args.graph else "Your model (RA-SQL)",
+        model_label,
         questions,
         schemas,
         n,
         use_graph=args.graph,
+        use_online=args.online,
+        online_url=args.online_url,
+        auth_token=os.environ.get("API_AUTH_TOKEN") or None,
+        delay=args.delay,
         db_meta=db_meta,
         prune_schema=args.prune_schema,
         top_k=args.top_k,
-        schema_style=args.schema_style,
+        schema_style=schema_style,
     )
     print_metrics(your_metrics)
 

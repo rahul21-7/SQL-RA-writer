@@ -27,6 +27,7 @@ type QueryRequest struct {
 	Question string `json:"question"`
 	DBID     string `json:"db_id"`
 	Model    string `json:"model"`
+	Schema   string `json:"schema,omitempty"`
 }
 
 // QueryResponse is the payload returned by POST /api/query.
@@ -317,6 +318,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	res, err := s.agent.GenerateQuery(r.Context(), agent.GenerateRequest{
 		Question: req.Question,
 		DBID:     req.DBID,
+		Schema:   req.Schema,
 		Mode:     req.Model,
 	})
 	if err != nil {

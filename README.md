@@ -102,6 +102,25 @@ Key takeaways from the ablation:
 
 ---
 
+## Online Evaluation Results (`gemini-3.5-flash-lite` + Go Tool Loop on Spider 20-Query Slice)
+
+Measured via `python python/eval.py --online --n 20` against Go `POST /api/query` (`AGENT_ENABLE_TOOLS=true`) with inline Spider schema passthrough and Spider `.sqlite` execution verification:
+
+| Run / Pacing | Provider & Mode | Exact Match | SQL Executed | Schema Conformance | SQL Generated | RA Valid |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `--delay 1.5` | `gemini-3.5-flash-lite` + 4 Go Tools | `40.0%` (`8/20`) | `40.0%` | `40.0%` | `40.0%` | `40.0%` |
+| **`--delay 5.0`** | **`gemini-3.5-flash-lite` + 4 Go Tools** | **`55.0%` (`11/20`)** | **`55.0%`** | **`55.0%`** | **`65.0%` (`13/20`)** | **`65.0%`** |
+
+Key takeaways from Online evaluation:
+- **100% precision on executable outputs (`11/11` in `--delay 5.0`, `8/8` in `--delay 1.5`)**: Every query that compiled into valid SQL and ran on SQLite returned Spider's exact gold result (`0` silent wrong-answer `x` outputs).
+- **Gemini 3 `thoughtSignature` pass-through (`internal/agent/provider.go`)**: Preserving `thoughtSignature` on `functionCall` parts enabled multi-turn `validate_ra` tool verification on Gemini 3 (`gemini-3.5-flash-lite`), which otherwise fails Turn 2 with HTTP `400`.
+- **Isolated schema passthrough (`internal/server/server.go`, `internal/agent/agent.go`)**: Accepting `schema` in `POST /api/query` parses Spider table/column catalogs dynamically (`parseSchemaPrompt`) so Go BM25 retrieval and tool schemas evaluate against the target Spider database without colliding with `forge.db`.
+- **Rate-limit pacing & remaining gaps**: Increasing `--delay` from `1.5s` to `5.0s` recovered `+5` queries (`40% → 55%`) by reducing Gemini free-tier `429` burst throttles (~`1040ms` failed retries). The remaining `7` `?` misses and `2` `!` SQLite execution misses came from residual `429` bursts and Spider constructs outside the ~10-operator RA subset (`NOT IN` subqueries, `INTERSECT`, `COUNT(DISTINCT)`, and `ORDER BY count(*)` / table-qualified `HAVING` when per-DB `EXPLAIN` is skipped in inline-schema mode).
+
+See **[Engineering Decisions & Accuracy Analysis](docs/architecture_decisions.md)** for full architectural trade-offs across offline and online modes.
+
+---
+
 ## Key Configuration Variables
 
 See [`.env.example`](.env.example) and [`config.example.json`](config.example.json) for all options:
@@ -111,7 +130,7 @@ See [`.env.example`](.env.example) and [`config.example.json`](config.example.js
 | `LLM_PROVIDER` | `auto` | `openai`, `gemini`, `anthropic`, `local`, or `auto` |
 | `LLM_API_KEY` | `""` | API key (or set `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`) |
 | `LLM_BASE_URL` | provider default | Custom OpenAI-compatible URL (OpenRouter, Groq, Ollama, vLLM, etc.) |
-| `LLM_MODEL` | provider default | Model name (e.g., `gpt-4o-mini`, `gemini-2.5-flash`, `claude-sonnet-4-20250514`) |
+| `LLM_MODEL` | provider default | Model name (e.g., `gpt-4o-mini`, `gemini-3.5-flash-lite`, `claude-sonnet-4-20250514`) |
 | `AGENT_ENABLE_TOOLS` | `true` | Enables multi-step schema/value lookup & `EXPLAIN` verification |
 | `DB_DRIVER` / `DB_DSN` | `sqlite` / `forge.db` | Database driver (`sqlite`, `postgres`, `mysql`) and connection string |
 | `DB_ALLOW_WRITE` | `false` | Keeps `/api/execute` strictly read-only (`SELECT`/`WITH` only) |
@@ -121,5 +140,6 @@ See [`.env.example`](.env.example) and [`config.example.json`](config.example.js
 
 ## Documentation
 - [Architecture Guide](docs/architecture_guide.md) — System architecture, packages, and ML concepts
+- [Engineering Decisions & Accuracy Analysis](docs/architecture_decisions.md) — ADRs comparing offline vs. online accuracy, retrieval choices, Gemini 3 fixes, and Spider error breakdown
 - [v1.0 Upgrade & Maintenance Guide](docs/v1_upgrade_changelog.md) — Full list of v1.0 changes, API reference, and what docs to keep updated
 - [Model Evaluation Guide](docs/evaluation_guide.md) — Spider dataset benchmarking instructions

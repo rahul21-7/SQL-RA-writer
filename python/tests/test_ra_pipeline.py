@@ -230,3 +230,59 @@ def test_eval_bm25_and_fk_schema_pruning(tmp_path):
     assert "employees {" in pruned
     assert "departments {" in pruned  # pulled via 1-hop FK from employees
     assert "logs {" not in pruned
+
+
+def test_eval_online_agent_mode(monkeypatch, tmp_path):
+    db_dir = tmp_path / "concert_singer"
+    db_dir.mkdir(parents=True)
+    db_file = db_dir / "concert_singer.sqlite"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE concert (concert_id INTEGER PRIMARY KEY, concert_name TEXT)")
+    conn.execute("INSERT INTO concert VALUES (1, 'Live Aid')")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(eval_mod, "DB_BASE_PATH", str(tmp_path))
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "ra": "π concert_name (concert)",
+                "sql": "SELECT concert_name FROM concert",
+            }
+
+    seen = {}
+
+    def fake_post(url, json=None, headers=None, timeout=60):
+        seen["url"] = url
+        seen["payload"] = json
+        return FakeResp()
+
+    monkeypatch.setattr(eval_mod.requests, "post", fake_post)
+
+    questions = [
+        {
+            "question": "List all concert names",
+            "db_id": "concert_singer",
+            "query": "SELECT concert_name FROM concert",
+        }
+    ]
+    schemas = {"concert_singer": "Table concert: (concert_id, concert_name)"}
+
+    metrics = eval_mod.evaluate(
+        "Online Test",
+        questions,
+        schemas,
+        n=1,
+        use_online=True,
+        online_url="http://localhost:8080/api/query",
+    )
+    summary = metrics.summary()
+    assert seen["url"] == "http://localhost:8080/api/query"
+    assert seen["payload"]["schema"] == "Table concert: (concert_id, concert_name)"
+    assert summary["exact_match_pct"] == 100.0
+    assert summary["schema_conformance"] == 100.0
+    assert summary["parse_rate"] == 100.0
+    assert summary["ra_valid_rate"] == 100.0

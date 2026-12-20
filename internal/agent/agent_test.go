@@ -379,3 +379,70 @@ func TestGeminiToolLoopPreservesThoughtSignature(t *testing.T) {
 		t.Fatalf("unexpected compiled SQL: %s", res.SQL)
 	}
 }
+
+func TestAgentCustomSchemaOverrideUsesProvidedTablesAndSkipsStoreExplain(t *testing.T) {
+	// Store has only seeded employees/departments, while request supplies a Spider schema "concert".
+	store := openTestStore(t)
+	var step atomic.Int32
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := step.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"choices": []map[string]interface{}{
+					{
+						"finish_reason": "tool_calls",
+						"message": map[string]interface{}{
+							"role": "assistant",
+							"tool_calls": []map[string]interface{}{
+								{
+									"id":   "call_1",
+									"type": "function",
+									"function": map[string]interface{}{
+										"name":      "validate_ra",
+										"arguments": `{"ra":"π concert_name (concert)"}`,
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{
+				{
+					"finish_reason": "stop",
+					"message": map[string]interface{}{
+						"role":    "assistant",
+						"content": `{"ra":"π concert_name (concert)","explanation":"Projects concert names."}`,
+					},
+				},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LLMProvider = "openai"
+	cfg.LLMBaseURL = mockLLM.URL
+	cfg.LLMAPIKey = "test-key"
+	cfg.AgentEnableTools = true
+
+	ag := NewAgent(cfg, nil, store, nil)
+	res, err := ag.GenerateQuery(context.Background(), GenerateRequest{
+		Question: "List all concert names",
+		DBID:     "concert_singer",
+		Schema:   "Table concert: (concert_id, concert_name)\nTable singer: (singer_id, name)",
+	})
+	if err != nil {
+		t.Fatalf("GenerateQuery with schema override failed: %v", err)
+	}
+	if len(res.ToolTrace) != 1 || !res.ToolTrace[0].OK {
+		t.Fatalf("expected validate_ra to succeed without failing on forge.db EXPLAIN: %+v", res.ToolTrace)
+	}
+	if res.SQL != "SELECT concert_name FROM concert" {
+		t.Fatalf("unexpected compiled SQL: %s", res.SQL)
+	}
+}

@@ -179,3 +179,73 @@ func TestServerBearerAuthMiddleware(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestServerQueryExplicitSchemaOverride(t *testing.T) {
+	conn, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	var capturedUserPrompt string
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "user" {
+				capturedUserPrompt = m.Content
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"choices": []map[string]interface{}{
+				{
+					"finish_reason": "stop",
+					"message": map[string]interface{}{
+						"role":    "assistant",
+						"content": `{"ra":"π concert_name (concert)","explanation":"Lists concert names."}`,
+					},
+				},
+			},
+		})
+	}))
+	t.Cleanup(mockLLM.Close)
+
+	cfg := config.DefaultConfig()
+	cfg.Driver = "sqlite"
+	cfg.Dialect = "sqlite"
+	cfg.LLMProvider = "openai"
+	cfg.LLMBaseURL = mockLLM.URL
+	cfg.LLMAPIKey = "test-key"
+	cfg.AgentEnableTools = true
+
+	store := db.NewStoreWithDB(conn, cfg)
+	if err := store.Seed(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(cfg, store, nil, feedback.NewStore(filepath.Join(t.TempDir(), "fb.jsonl")), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	srv.staticDir = filepath.Join(t.TempDir(), "no-static")
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	payload := `{"question":"List concert names","db_id":"concert_singer","schema":"Table concert: (concert_id, concert_name)"}`
+	resp, err := http.Post(ts.URL+"/api/query", "application/json", bytes.NewBufferString(payload))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %v (err=%v)", resp, err)
+	}
+	var qResp QueryResponse
+	_ = json.NewDecoder(resp.Body).Decode(&qResp)
+	resp.Body.Close()
+
+	if qResp.SQL != "SELECT concert_name FROM concert" {
+		t.Fatalf("unexpected SQL: %s", qResp.SQL)
+	}
+	if !bytes.Contains([]byte(capturedUserPrompt), []byte("Table concert")) {
+		t.Fatalf("expected override schema in prompt, got %s", capturedUserPrompt)
+	}
+}
