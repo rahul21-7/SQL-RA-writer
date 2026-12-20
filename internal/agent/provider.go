@@ -22,9 +22,10 @@ type ToolDefinition struct {
 
 // ToolCall represents a tool invocation requested by an LLM.
 type ToolCall struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"` // Raw JSON object string
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Arguments        string `json:"arguments"` // Raw JSON object string
+	ThoughtSignature string `json:"thought_signature,omitempty"`
 }
 
 // Message represents a single chat turn (system, user, assistant, or tool result).
@@ -279,19 +280,23 @@ func (p *GeminiProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 
 	var systemParts []map[string]string
 	contents := make([]map[string]interface{}, 0, len(req.Messages))
+	prevWasTool := false
 
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "system":
+			prevWasTool = false
 			if m.Content != "" {
 				systemParts = append(systemParts, map[string]string{"text": m.Content})
 			}
 		case "user":
+			prevWasTool = false
 			contents = append(contents, map[string]interface{}{
 				"role":  "user",
 				"parts": []map[string]interface{}{{"text": m.Content}},
 			})
 		case "assistant":
+			prevWasTool = false
 			parts := make([]map[string]interface{}, 0)
 			if m.Content != "" {
 				parts = append(parts, map[string]interface{}{"text": m.Content})
@@ -301,12 +306,16 @@ func (p *GeminiProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 				if err := json.Unmarshal([]byte(tc.Arguments), &argsObj); err != nil {
 					argsObj = map[string]interface{}{}
 				}
-				parts = append(parts, map[string]interface{}{
+				fcPart := map[string]interface{}{
 					"functionCall": map[string]interface{}{
 						"name": tc.Name,
 						"args": argsObj,
 					},
-				})
+				}
+				if tc.ThoughtSignature != "" {
+					fcPart["thoughtSignature"] = tc.ThoughtSignature
+				}
+				parts = append(parts, fcPart)
 			}
 			contents = append(contents, map[string]interface{}{
 				"role":  "model",
@@ -317,17 +326,22 @@ func (p *GeminiProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 			if err := json.Unmarshal([]byte(m.Content), &respObj); err != nil {
 				respObj = map[string]interface{}{"result": m.Content}
 			}
-			contents = append(contents, map[string]interface{}{
-				"role": "user",
-				"parts": []map[string]interface{}{
-					{
-						"functionResponse": map[string]interface{}{
-							"name":     m.Name,
-							"response": respObj,
-						},
-					},
+			respPart := map[string]interface{}{
+				"functionResponse": map[string]interface{}{
+					"name":     m.Name,
+					"response": respObj,
 				},
-			})
+			}
+			if prevWasTool && len(contents) > 0 {
+				existing := contents[len(contents)-1]["parts"].([]map[string]interface{})
+				contents[len(contents)-1]["parts"] = append(existing, respPart)
+			} else {
+				contents = append(contents, map[string]interface{}{
+					"role":  "user",
+					"parts": []map[string]interface{}{respPart},
+				})
+				prevWasTool = true
+			}
 		}
 	}
 
@@ -369,8 +383,10 @@ func (p *GeminiProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 			FinishReason string `json:"finishReason"`
 			Content      struct {
 				Parts []struct {
-					Text         string `json:"text"`
-					FunctionCall *struct {
+					Text             string `json:"text"`
+					Thought          bool   `json:"thought"`
+					ThoughtSignature string `json:"thoughtSignature"`
+					FunctionCall     *struct {
 						Name string                 `json:"name"`
 						Args map[string]interface{} `json:"args"`
 					} `json:"functionCall"`
@@ -386,15 +402,16 @@ func (p *GeminiProvider) Chat(ctx context.Context, req ChatRequest) (ChatRespons
 	var textParts []string
 	var toolCalls []ToolCall
 	for idx, part := range cand.Content.Parts {
-		if part.Text != "" {
+		if part.Text != "" && !part.Thought {
 			textParts = append(textParts, part.Text)
 		}
 		if part.FunctionCall != nil {
 			argBytes, _ := json.Marshal(part.FunctionCall.Args)
 			toolCalls = append(toolCalls, ToolCall{
-				ID:        fmt.Sprintf("gemini_call_%d", idx),
-				Name:      part.FunctionCall.Name,
-				Arguments: string(argBytes),
+				ID:               fmt.Sprintf("gemini_call_%d", idx),
+				Name:             part.FunctionCall.Name,
+				Arguments:        string(argBytes),
+				ThoughtSignature: part.ThoughtSignature,
 			})
 		}
 	}

@@ -179,7 +179,7 @@ func ResolveDefaults(cfg *Config) {
 			cfg.LLMBaseURL = "https://generativelanguage.googleapis.com/v1beta"
 		}
 		if cfg.LLMModel == "" {
-			cfg.LLMModel = "gemini-2.5-flash"
+			cfg.LLMModel = "gemini-3.5-flash-lite"
 		}
 	case "anthropic":
 		if cfg.LLMAPIKey == "" {

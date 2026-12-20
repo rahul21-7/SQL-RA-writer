@@ -289,3 +289,93 @@ func TestLocalLangGraphAgentDelegation(t *testing.T) {
 		t.Fatalf("unexpected SQL: %s", res.SQL)
 	}
 }
+
+func TestGeminiToolLoopPreservesThoughtSignature(t *testing.T) {
+	store := openTestStore(t)
+	var step atomic.Int32
+	var echoedSignature string
+
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := step.Add(1)
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"candidates": []map[string]interface{}{
+					{
+						"finishReason": "STOP",
+						"content": map[string]interface{}{
+							"parts": []map[string]interface{}{
+								{"thought": true, "text": "Checking RA against schema"},
+								{
+									"functionCall": map[string]interface{}{
+										"name": "validate_ra",
+										"args": map[string]interface{}{"ra": "π name (employees)"},
+									},
+									"thoughtSignature": "sig-opaque-xyz",
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+
+		var payload struct {
+			Contents []struct {
+				Role  string `json:"role"`
+				Parts []struct {
+					ThoughtSignature string                 `json:"thoughtSignature"`
+					FunctionCall     map[string]interface{} `json:"functionCall"`
+				} `json:"parts"`
+			} `json:"contents"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("failed to decode gemini request: %v", err)
+		}
+		for _, c := range payload.Contents {
+			if c.Role == "model" {
+				for _, p := range c.Parts {
+					if p.FunctionCall != nil {
+						echoedSignature = p.ThoughtSignature
+					}
+				}
+			}
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"candidates": []map[string]interface{}{
+				{
+					"finishReason": "STOP",
+					"content": map[string]interface{}{
+						"parts": []map[string]interface{}{
+							{"text": `{"ra":"π name (employees)","explanation":"Lists employee names."}`},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer gemSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LLMProvider = "gemini"
+	cfg.LLMBaseURL = gemSrv.URL
+	cfg.LLMAPIKey = "gem-key"
+	cfg.LLMModel = "gemini-3.5-flash-lite"
+	cfg.AgentEnableTools = true
+	cfg.AgentMaxSteps = 4
+
+	ag := NewAgent(cfg, nil, store, nil)
+	res, err := ag.GenerateQuery(context.Background(), GenerateRequest{
+		Question: "List employee names",
+	})
+	if err != nil {
+		t.Fatalf("Gemini tool loop failed: %v", err)
+	}
+	if echoedSignature != "sig-opaque-xyz" {
+		t.Fatalf("expected thoughtSignature to round-trip, got %q", echoedSignature)
+	}
+	if res.SQL != "SELECT name FROM employees" {
+		t.Fatalf("unexpected compiled SQL: %s", res.SQL)
+	}
+}
