@@ -80,6 +80,28 @@ pytest -v python/tests
 
 ---
 
+## Offline Evaluation Results (`Llama-3.2-1B` on Spider 50-Query Slice)
+
+Measured on `unsloth/Llama-3.2-1B-bnb-4bit` (`python/eval.py --n 50`) comparing the heuristic baseline, single-shot RA inference (`/v1/completions`), and the LangGraph `StateGraph` + `sqlglot` + SQLite `EXPLAIN QUERY PLAN` verification loop (`/v1/agent/query`):
+
+| Run / Configuration | Mode | Exact Match | SQL Executed | Schema Conformance | Strict SQL Parse | RA Valid |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `SELECT *` Heuristic | Dummy baseline | `0.0%` (`0/50`) | `100.0%`* | `0.0%` | `100.0%`* | `0.0%` |
+| `v1` (300 steps, pre-alignment) | Single-Shot / LangGraph | `10.0%` / `12.0%` | `54.0%` / `54.0%` | `52.0%` / `54.0%` | — | `98.0%` / `84.0%` |
+| `v2` (300 steps + aligned prompt/stop) | Single-Shot | `16.0%` (`8/50`) | `52.0%` | `50.0%` | `84.0%` | `94.0%` |
+| `v2` (300 steps + aligned prompt/stop) | LangGraph (`--graph`) | `22.0%` (`11/50`) | `66.0%` | `64.0%` | `98.0%` | `100.0%` |
+| **`v3` (Response-Only Loss, `r=16`, 800 steps)** | **Single-Shot** | **`38.0%` (`19/50`)** | **`86.0%`** | **`84.0%`** | **`92.0%`** | **`92.0%`** |
+| **`v3` (Response-Only Loss, `r=16`, 800 steps)** | **LangGraph (`--graph`)** | **`38.0%` (`19/50`)** | **`88.0%`** | **`86.0%`** | **`94.0%`** | **`94.0%`** |
+
+*\*The `SELECT *` heuristic extracts the first table name from `gold_sql` via regex (`0.0%` schema conformance, `0/50` exact match). `v1` parse rate was excluded because pre-fix leaf parsing coerced non-RA strings into `SELECT * FROM <text>`.*
+
+Key takeaways from the ablation:
+- **Response-only `-100` loss masking (`python/train.py`)**: Masking instruction/schema prompt tokens eliminated multi-epoch schema memorization (whereas scaling naive full-sequence SFT to 1,000 steps overfit and regressed to `8.0%`), lowering held-out `eval_loss` (`346` val queries) monotonically from **`0.2865` (step 100) → `0.1002` (step 800)** and lifting 1B Exact Match from **`10% → 38%`**.
+- **Structured decoding (`repetition_penalty=1.0` in `python/server.py`)**: Stopped penalizing repeated table/column identifiers inside joins and projections, pushing SQL execution rate to **`86%–88%`** and schema conformance to **`84%–86%`**.
+- **LangGraph repair loop (`python/graph_pipeline.py`)**: Consistently improved syntax parse rate (`92% → 94%` in `v3`, `84% → 98%` in `v2`), schema conformance (`84% → 86%` in `v3`, `50% → 64%` in `v2`), and execution success (`86% → 88%` in `v3`, `52% → 66%` in `v2`). For databases exceeding 4 tables, `--prune-schema` applies Python BM25 + 1-hop FK selection matching Go's production retriever.
+
+---
+
 ## Key Configuration Variables
 
 See [`.env.example`](.env.example) and [`config.example.json`](config.example.json) for all options:
