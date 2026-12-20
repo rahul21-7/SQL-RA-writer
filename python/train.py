@@ -9,8 +9,7 @@ import os
 import platform
 from unsloth import FastLanguageModel
 from datasets import load_dataset
-from trl import SFTTrainer
-from transformers import TrainingArguments
+from transformers import DataCollatorForSeq2Seq, Trainer, TrainingArguments
 
 os.environ["UNSLOTH_USE_FLEX_ATTENTION"] = "0"
 os.environ["TORCHINDUCTOR_WORKER_START"] = "spawn"
@@ -36,108 +35,122 @@ model, tokenizer = FastLanguageModel.from_pretrained(
     device_map = "auto",
 )
 
-# FIX 3: LoRA rank reduced from 16 → 8.
-#   r=16 with 7 target modules = ~11M trainable params on a 1B model.
-#   r=8 halves the adapter memory with negligible quality drop for this task.
-#   lora_alpha kept at 16 (alpha/r = 2.0, a good ratio for fast learning).
+LORA_R = int(os.environ.get("LORA_R", "16"))
+LORA_ALPHA = int(os.environ.get("LORA_ALPHA", "32"))
 model = FastLanguageModel.get_peft_model(
     model,
-    r = 8,
+    r = LORA_R,
     target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
                       "gate_proj", "up_proj", "down_proj"],
-    lora_alpha = 16,
+    lora_alpha = LORA_ALPHA,
     lora_dropout = 0,
     bias = "none",
     use_gradient_checkpointing = "unsloth",  # Unsloth's checkpointing saves ~30% VRAM
 )
 
 # =========================================================
-# 2. Prompt Template — identical to agent.go and test.py
+# 2. Prompt Template — identical to agent.go, graph_pipeline.py, and test.py
 # =========================================================
-prompt_style = """### Instruction:
-Convert the SQL query to Relational Algebra.
-
-### Input:
-{}
-
-### Response:
-RA: {}"""
-
-def formatting_prompts_func(examples):
-    inputs  = examples["input"]
-    outputs = examples["output"]
-    texts = []
-    for i, o in zip(inputs, outputs):
-        text = prompt_style.format(i, o) + tokenizer.eos_token
-        texts.append(text)
-    return texts
+PROMPT_HEADER = (
+    "### Instruction:\n"
+    "Convert the SQL query to Relational Algebra.\n\n"
+    "### Input:\n"
+    "{}\n\n"
+    "### Response:\n"
+)
 
 # =========================================================
-# 3. Load Dataset — filter examples that are too long
-# The crash "Input IDs of shape [1, 521] > max 512" happens when
-# a prompt is longer than max_seq_length. We tokenize every example
-# upfront and drop anything over MAX_SEQ_LEN so the trainer never
-# sees an oversized input. Typical keep rate is 95-99%.
+# 3. Load Dataset — pre-tokenize with response-only loss masking (-100)
+# Masking prompt/schema tokens with -100 avoids wasting 85% of gradients on
+# schema boilerplate and prevents multi-epoch prompt-continuation overfitting.
 # =========================================================
 MAX_SEQ_LEN = 640
 
 dataset = load_dataset("json", data_files="data/train_ra.json", split="train")
 
-def is_within_length(example):
-    text = prompt_style.format(example["input"], example["output"]) + tokenizer.eos_token
-    token_count = len(tokenizer(text, add_special_tokens=True)["input_ids"])
-    return token_count <= MAX_SEQ_LEN
+def tokenize_with_response_mask(example):
+    prefix_text = PROMPT_HEADER.format(example["input"])
+    response_text = f"RA: {example['output']}{tokenizer.eos_token}"
+    prefix_ids = tokenizer(prefix_text, add_special_tokens=True)["input_ids"]
+    full_enc = tokenizer(prefix_text + response_text, add_special_tokens=True)
+    input_ids = full_enc["input_ids"]
+    attention_mask = full_enc["attention_mask"]
+
+    # Match exact shared prefix boundary in case of BPE edge merges.
+    mask_len = 0
+    limit = min(len(prefix_ids), len(input_ids))
+    while mask_len < limit and prefix_ids[mask_len] == input_ids[mask_len]:
+        mask_len += 1
+    if mask_len >= len(input_ids):
+        mask_len = max(0, len(input_ids) - 1)
+
+    labels = [-100] * mask_len + input_ids[mask_len:]
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
 
 before = len(dataset)
-dataset = dataset.filter(is_within_length)
+dataset = dataset.map(tokenize_with_response_mask, remove_columns=dataset.column_names)
+dataset = dataset.filter(lambda ex: len(ex["input_ids"]) <= MAX_SEQ_LEN)
 after  = len(dataset)
 print(f"Dataset: kept {after}/{before} examples (dropped {before - after} over {MAX_SEQ_LEN} tokens)")
 
-# =========================================================
-# 4. Trainer Setup
-# FIX 4: per_device_train_batch_size reduced from 4 → 1.
-#   batch_size=4 with seq_len=2048 was the primary OOM cause.
-#   We compensate with gradient_accumulation_steps=16 to keep
-#   the effective batch size at 16 (same as before: 1 x 16 = 16).
-#
-# FIX 5: dataloader_pin_memory=False
-#   Pin memory pre-allocates CPU RAM for faster GPU transfers,
-#   but on Windows it can cause extra VRAM pressure. Disable it.
-#
-# FIX 6: dataloader_num_workers=0
-#   Windows multiprocessing with PyTorch dataloaders is unstable
-#   and can leak memory. 0 = use the main process only.
-# =========================================================
-MAX_STEPS = int(os.environ.get("MAX_STEPS", "600"))
+split = dataset.train_test_split(test_size=0.05, seed=42)
+train_dataset, eval_dataset = split["train"], split["test"]
+print(f"Split: {len(train_dataset)} train / {len(eval_dataset)} validation (eval_loss checkpointing)")
 
-trainer = SFTTrainer(
+sample_labels = train_dataset[0]["labels"]
+active_tokens = sum(1 for x in sample_labels if x != -100)
+print(
+    f"Response-only loss masking active on sample 0: "
+    f"{active_tokens}/{len(sample_labels)} RA target tokens unmasked"
+)
+
+# =========================================================
+# 4. Trainer Setup — Response-Only Masked Loss + Cosine LR + Best Checkpoint
+# =========================================================
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "800"))
+EVAL_STEPS = min(100, max(20, MAX_STEPS // 4))
+WARMUP_STEPS = max(10, MAX_STEPS // 20)
+LEARNING_RATE = float(os.environ.get("LEARNING_RATE", "1.5e-4"))
+
+trainer = Trainer(
     model = model,
-    tokenizer = tokenizer,
-    train_dataset = dataset,
-    formatting_func = formatting_prompts_func,
-    max_seq_length = MAX_SEQ_LEN,   # Must match the value above
+    train_dataset = train_dataset,
+    eval_dataset = eval_dataset,
+    data_collator = DataCollatorForSeq2Seq(tokenizer=tokenizer, padding=True),
     args = TrainingArguments(
-        per_device_train_batch_size = 1,       # FIX 4: was 4
-        gradient_accumulation_steps = 16,      # FIX 4: was 4 — keeps effective batch = 16
-        warmup_steps = 10,
+        per_device_train_batch_size = 1,
+        per_device_eval_batch_size = 1,
+        gradient_accumulation_steps = 16,      # keeps effective batch size = 16
+        warmup_steps = WARMUP_STEPS,
+        lr_scheduler_type = "cosine",
         max_steps = MAX_STEPS,
-        learning_rate = 2e-4,
+        learning_rate = LEARNING_RATE,
         fp16 = not torch.cuda.is_bf16_supported(),
         bf16 = torch.cuda.is_bf16_supported(),
-        logging_steps = 10,                    # Less console spam
-        eval_strategy = "no",
-        save_strategy = "no",
+        logging_steps = 10,
+        eval_strategy = "steps",
+        eval_steps = EVAL_STEPS,
+        save_strategy = "steps",
+        save_steps = EVAL_STEPS,
+        save_total_limit = 2,
+        load_best_model_at_end = True,
+        metric_for_best_model = "eval_loss",
+        greater_is_better = False,
         optim = "adamw_8bit",
         weight_decay = 0.01,
         output_dir = "outputs",
         report_to = "none",
-        dataloader_pin_memory = False,         # FIX 5
-        dataloader_num_workers = 0,            # FIX 6
+        dataloader_pin_memory = False,
+        dataloader_num_workers = 0,
     ),
 )
 
-print("🚀 Training starting (6GB GPU mode)...")
+print(f"🚀 Training starting (Response-Only Loss | r={LORA_R} | steps={MAX_STEPS} | lr={LEARNING_RATE})...")
 trainer.train()
 model.save_pretrained("final_model_lora")
 tokenizer.save_pretrained("final_model_lora")
-print("✅ Done! LoRA adapters saved in 'final_model_lora'.")
+print("✅ Done! Best LoRA adapters saved in 'final_model_lora'.")

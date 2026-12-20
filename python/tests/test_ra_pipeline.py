@@ -202,3 +202,31 @@ def test_server_truncate_at_stop():
 
     raw = "\n  π name (employees)\n### Input:\nQuestion: extra"
     assert srv_mod._truncate_at_stop(raw, ["\n", "###"]) == "π name (employees)"
+
+
+def test_eval_bm25_and_fk_schema_pruning(tmp_path):
+    tables_file = tmp_path / "tables.json"
+    tables_file.write_text(
+        json.dumps([
+            {
+                "db_id": "corp",
+                "table_names_original": ["employees", "departments", "projects", "logs"],
+                "column_names_original": [
+                    [-1, "*"],
+                    [0, "id"], [0, "emp_name"], [0, "dept_id"],
+                    [1, "id"], [1, "dept_name"],
+                    [2, "id"], [2, "title"],
+                    [3, "id"], [3, "event_msg"],
+                ],
+                "foreign_keys": [[3, 4]],  # employees.dept_id -> departments.id
+            }
+        ]),
+        encoding="utf-8",
+    )
+    meta = eval_mod.load_db_metadata(str(tables_file))
+    pruned = eval_mod.prune_schema_for_question(
+        "List emp_name values", meta["corp"], top_k=1, format_style="legacy"
+    )
+    assert "employees {" in pruned
+    assert "departments {" in pruned  # pulled via 1-hop FK from employees
+    assert "logs {" not in pruned

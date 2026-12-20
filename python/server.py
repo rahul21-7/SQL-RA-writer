@@ -103,7 +103,8 @@ def generate_ra(
     gen_kwargs = {
         "max_new_tokens": max(1, min(int(max_tokens or 128), 512)),
         "do_sample": do_sample,
-        "repetition_penalty": 1.2,
+        # Do not penalize repeating table/column identifiers in joins and projections.
+        "repetition_penalty": 1.0,
         "pad_token_id": tokenizer.eos_token_id,
     }
     if stop_seqs:

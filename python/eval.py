@@ -14,9 +14,11 @@ import sys
 import os
 import re
 import json
+import math
 import sqlite3
 import requests
 import argparse
+from collections import Counter
 from datetime import datetime
 
 PYTHON_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -49,24 +51,99 @@ Schema: {schema}
 RA: """
 
 # ─── Schema loader ───────────────────────────────────────────────────────────
-def load_schemas(tables_path, format_style="legacy"):
+def load_db_metadata(tables_path):
+    """Load table columns and foreign-key adjacency per db_id from Spider tables.json."""
     with open(tables_path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    schemas = {}
+    meta = {}
     for db in data:
         db_id = db["db_id"]
-        tables = db["table_names_original"]
-        columns = db["column_names_original"]
-        parts = []
+        tables = db.get("table_names_original", [])
+        columns = db.get("column_names_original", [])
+        table_cols = {}
         for i, table in enumerate(tables):
-            cols = [c[1] for c in columns if c[0] == i]
-            if format_style == "legacy":
-                parts.append(f"{table} {{ {', '.join(cols)} }}")
-            else:
-                parts.append(f"Table {table}: ({', '.join(cols)})")
-        sep = " | " if format_style == "legacy" else "\n"
-        schemas[db_id] = sep.join(parts)
-    return schemas
+            table_cols[table] = [c[1] for c in columns if c[0] == i]
+        fk_adj = {t: set() for t in tables}
+        for fk in db.get("foreign_keys", []):
+            if len(fk) != 2:
+                continue
+            c1, c2 = fk
+            if 0 <= c1 < len(columns) and 0 <= c2 < len(columns):
+                t1_idx, t2_idx = columns[c1][0], columns[c2][0]
+                if 0 <= t1_idx < len(tables) and 0 <= t2_idx < len(tables):
+                    t1, t2 = tables[t1_idx], tables[t2_idx]
+                    if t1 != t2:
+                        fk_adj[t1].add(t2)
+                        fk_adj[t2].add(t1)
+        meta[db_id] = {"tables": tables, "table_cols": table_cols, "fk_adj": fk_adj}
+    return meta
+
+
+def _tokenize_ident(text):
+    """Split camelCase and snake_case identifiers into lowercase search tokens."""
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text or "")
+    return [t for t in re.split(r"[^a-zA-Z0-9]+", expanded.lower()) if t]
+
+
+def format_schema_tables(tables, table_cols, format_style="legacy"):
+    parts = []
+    for table in tables:
+        cols = table_cols.get(table, [])
+        if format_style == "legacy":
+            parts.append(f"{table} {{ {', '.join(cols)} }}")
+        else:
+            parts.append(f"Table {table}: ({', '.join(cols)})")
+    sep = " | " if format_style == "legacy" else "\n"
+    return sep.join(parts)
+
+
+def prune_schema_for_question(question, db_info, top_k=4, format_style="legacy"):
+    """Select top-K tables via BM25 and expand 1-hop foreign-key neighbors."""
+    tables = db_info["tables"]
+    table_cols = db_info["table_cols"]
+    if len(tables) <= top_k:
+        return format_schema_tables(tables, table_cols, format_style=format_style)
+
+    q_tokens = _tokenize_ident(question)
+    docs = {
+        t: _tokenize_ident(t) + [tok for col in table_cols[t] for tok in _tokenize_ident(col)]
+        for t in tables
+    }
+    n_docs = len(tables)
+    avgdl = sum(len(d) for d in docs.values()) / max(1, n_docs)
+    df = Counter()
+    for d in docs.values():
+        for tok in set(d):
+            df[tok] += 1
+
+    k1, b = 1.5, 0.75
+    scores = []
+    for idx, t in enumerate(tables):
+        tf = Counter(docs[t])
+        dl = len(docs[t]) or 1
+        score = 0.0
+        for qt in q_tokens:
+            if tf[qt] == 0:
+                continue
+            idf = math.log((n_docs - df[qt] + 0.5) / (df[qt] + 0.5) + 1.0)
+            score += idf * (tf[qt] * (k1 + 1.0)) / (tf[qt] + k1 * (1.0 - b + b * dl / avgdl))
+        scores.append((score, -idx, t))
+
+    scores.sort(reverse=True)
+    selected = {t for _, _, t in scores[:top_k]}
+    fk_adj = db_info.get("fk_adj", {})
+    for t in list(selected):
+        selected.update(fk_adj.get(t, ()))
+    ordered = [t for t in tables if t in selected]
+    return format_schema_tables(ordered, table_cols, format_style=format_style)
+
+
+def load_schemas(tables_path, format_style="legacy"):
+    meta = load_db_metadata(tables_path)
+    return {
+        db_id: format_schema_tables(info["tables"], info["table_cols"], format_style=format_style)
+        for db_id, info in meta.items()
+    }
 
 # ─── RA → SQL (Python port, same as train_rl.py) ─────────────────────────────
 def strip_aliases(s):
@@ -264,7 +341,7 @@ def print_metrics(m):
     print(f"{'-'*50}")
 
 # ─── Main evaluation loop ─────────────────────────────────────────────────────
-def evaluate(model_name, questions, schemas, n, use_graph=False):
+def evaluate(model_name, questions, schemas, n, use_graph=False, db_meta=None, prune_schema=False, top_k=4, schema_style="legacy"):
     metrics = Metrics(model_name)
     print(f"\nEvaluating {model_name} on {n} questions...")
     print("  [Progress: . = correct  x = wrong  ! = SQL error  ? = parse fail]\n  ", end="", flush=True)
@@ -273,8 +350,13 @@ def evaluate(model_name, questions, schemas, n, use_graph=False):
         question = entry["question"]
         db_id    = entry["db_id"]
         gold_sql = entry["query"]
-        schema   = schemas.get(db_id, "")
-        catalog  = parse_schema_catalog(schema)
+        full_schema = schemas.get(db_id, "")
+        schema = (
+            prune_schema_for_question(question, db_meta[db_id], top_k=top_k, format_style=schema_style)
+            if (prune_schema and db_meta and db_id in db_meta)
+            else full_schema
+        )
+        catalog = parse_schema_catalog(full_schema)
 
         # Get model output
         if use_graph:
@@ -313,6 +395,8 @@ def main():
     parser.add_argument("--n",       type=int, default=200,   help="Number of questions to evaluate")
     parser.add_argument("--data",    type=str, default=DEV_DATA_PATH, help="Path to Spider JSON dataset")
     parser.add_argument("--schema-style", choices=["legacy", "standard"], default="legacy", help="Schema formatting style matching SFT data")
+    parser.add_argument("--prune-schema", action="store_true", help="Prune tables per question via BM25 + 1-hop FK (mirrors Go retriever)")
+    parser.add_argument("--top-k",   type=int, default=4,     help="Top-K BM25 tables before 1-hop FK expansion when --prune-schema is set")
     parser.add_argument("--graph",   action="store_true",     help="Evaluate via LangGraph /v1/agent/query endpoint")
     parser.add_argument("--compare", type=str, default=None,  help="Compare against: sqlcoder JSON results file, or use baseline")
     parser.add_argument("--out",     type=str, default=None,  help="Save results to JSON file")
@@ -321,12 +405,23 @@ def main():
     print("Loading data...")
     with open(args.data, "r", encoding="utf-8") as f:
         questions = json.load(f)
+    db_meta = load_db_metadata(TABLES_PATH)
     schemas = load_schemas(TABLES_PATH, format_style=args.schema_style)
 
     n = min(args.n, len(questions))
 
     # Evaluate your model
-    your_metrics = evaluate("Your model (Llama-3.2-1B + LangGraph RA-SQL)" if args.graph else "Your model (RA-SQL)", questions, schemas, n, use_graph=args.graph)
+    your_metrics = evaluate(
+        "Your model (Llama-3.2-1B + LangGraph RA-SQL)" if args.graph else "Your model (RA-SQL)",
+        questions,
+        schemas,
+        n,
+        use_graph=args.graph,
+        db_meta=db_meta,
+        prune_schema=args.prune_schema,
+        top_k=args.top_k,
+        schema_style=args.schema_style,
+    )
     print_metrics(your_metrics)
 
     # Compare against a baseline if requested
